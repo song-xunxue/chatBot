@@ -50,8 +50,10 @@
 
 ---
 
-## 3. 当前状态快照（2026-11-12 更新，动手前先核实）
+## 3. 当前状态快照（2026-11-21 更新，动手前先核实）
 
+- **记忆机制批次3（2026-11-12~11-20 完成双栈，11-21 提交，795/687 测全绿）**：①**Ollama embedding 接入**——`embedding.py` GLM 泛化为 `OpenAICompatEmbedding`（base_url 参数化，GLM 降为兼容子类），工厂新增 `ollama` 分支（端点复用 `LOCAL_LLM_API_BASE` 补 `/v1`，模型 bge-m3 1024 维）；**仅 6390 栈 .env 已切 `MEMORY_EMBEDDING_PROVIDER=ollama`，大肥鱼用户拍板保持纯 BM25（.env 显式置空防默认值漂移）**；`memory_embedding_provider` 代码默认 glm→空（清告警）。②**向量维度防线**（coordinator 两处+retriever.cosine）：redis 存量向量维度不符→懒补覆盖/cosine 返 0，防换 provider 后新旧维度 zip 截断出垃圾相似度。③**user_alias 单行称呼防御**（根修 11-03 三行变体列表事故）：PersonaCard.sanitize_alias（构造/from_dict/导入全路径）+ set_persona 写盘双保险 + encoder._alias_label 三处消费点兜底；示例值已中性化（阿君）。④**MCP 握手限时**：`connect_all` 加 `_CONNECT_TIMEOUT=15s`（uvx 冷缓存拉包悬挂 11-20 实测会卡死启动，超时隔离跳过）+ 两栈 .env uvx 改绝对路径。⑤**continuous_send v0.2.0 策略升级**（DSH/AstrBot/本项目三路调研拍板）：`split_mode=sentence` 句级拆分（补「单行回复整条单发」缺口，括号深度/连续标点/右引号规则）+ `interval_mode=typing` 对数打字间隔（新默认，AstrBot 公式）+ 表情包 token 恒排尾段 + config_schema 数值参数补 min/max。
+- **Ollama 启动器体系（2026-11-21 双栈）**：根 `scripts/start-ollama.ps1`/`stop-ollama.ps1`（共用单实例 11434：幂等在线跳过 + OLLAMA_MODELS 进程级注入 + 模型在位核验（bge-m3/qwen3:8b，缺失只告警；/api/tags 带重试防 GPU 探测期误报）+ 强杀精确匹配 ollama 系进程）；两栈一键启动器 1.5 段接入（独立进程调用防子脚本 exit 带崩，失败不阻塞启动）；`make_launchers.ps1` 更新为十三件套（**仓库内一律中性 chatbot-* 命名**，桌面存在用户手动改名的快捷方式属私有不受限）；实测矩阵全绿（空闲关闭/冷启动/幂等/bge-m3 嵌入探针 1024 维/运行中关闭）。注意：bash 管道跑启动器会因 ollama 子进程继承管道写端而挂 tail——生产路径（桌面 lnk/一键启动器）无管道不受影响。
 - **⚠️ 会话环境变量陷阱（2026-11-12 实证，重要）**：启动 Claude Code 的那个终端 export 过**旧的 `DEEPSEEK_API_KEY`（尾4 f6a4，已失效）**——pydantic-settings 的 OS 环境变量优先级**高于 .env**，从该会话重启的 server/探针全被旧 key 污染（401）；解法=`env -u DEEPSEEK_API_KEY` 重启。桌面启动器（explorer 进程树）不受影响，但**该终端不关，每次从它重启都会踩**。Windows User/Machine 级已核实干净，profile 文件也无——只在那个终端进程里。
 - **vision 切 DeepSeek（2026-11-12 双栈生效）**：GLM key 因账单作废（Coding Plan 到期+无余额，429 持续）→ 用户立规「以后都改用 deepseek」，新 DEEPSEEK_API_KEY 已轮换双栈。**`modality/deepseek.py` 新建**（OpenAI 兼容多模态，registry 注册 `deepseek` spec）+ `.env` `MULTIMODAL_VISION_PROVIDER=deepseek`；**deepseek-chat 实测支持图像输入**（1x1 像素问色答「红色」、prompt_tokens 198 vs 纯文本 ~10——推翻「DeepSeek 无视觉」的旧认知，LLM 能力问题必须实测别凭记忆答）。真表情包识别产出正确 token（`[表情包: 猫耳少女穿晓袍一脸无语，配字"啊这"]`）。GLM_API_KEY 已从 .env 移除（embedding 本就降级，删除省掉注定 429 的调用；GLM 充值后可随时加回）。
 - **表情包人工注册纠错（2026-11-12，重要教训）**：11-11 看图手写描述注册的 5 张里 **4 张张冠李戴**——并行 Read 多张图时返回显示顺序与调用顺序错位（00c1↔16e2 互换、6097→6804→ae46 三元循环）。已逐张**串行**复核纠正：00c1=哇哦瞪眼女孩/16e2=圆框眼镜微笑女孩/6804=警察拷起来/ae46ef=兔子吃瓜群像；`face_6097f76c9df0d061.jpg` 才是真 QQ 举报截图，已双栈移出 lib 并删文件。**教训：看图定内容必须逐张串行看，绝不并行批量**。lib 现状 62/62 双栈一致。
@@ -275,7 +277,7 @@ ssh ... 'cd ~/ChatBot-V3 && tar xzf v3.tgz --strip-components=1 && sudo bash scr
 |---|---|---|
 | GPT-SoVITS | `E:\GPT-SoVITS`（api_v2 :9880，dania 语音模型） | 桌面「TTS 启动器」启动器一键拉起 api_v2+frpc+心跳；**与 V2.0 启动器共享隧道，不能同时跑** |
 | frpc | `V3.0/tts-tools/frp/` | 两条隧道：9880 GSV / 11434 Ollama；frps 在云服务器 :7000 |
-| Ollama | `D:\ollama`（zip 版，qwen3:8b 5.2GB） | **重启后须手动启动 serve**；OLLAMA_MODELS=D:\ollama\models |
+| Ollama | `D:\ollama`（zip 版，qwen3:8b 5.2GB + bge-m3） | 桌面「Ollama 启动器」或任一栈一键启动器自动带起（2026-11-21 起，幂等无窗）；OLLAMA_MODELS=D:\ollama\models；bge-m3=6390 栈记忆向量（1024 维） |
 | 训练 | conda `llmtrain` + `V3.0/training/` | HF 缓存 D:\llmtrain-cache；HF_ENDPOINT=hf-mirror.com；产物 outputs/ 永久存档不入库 |
 
 ---

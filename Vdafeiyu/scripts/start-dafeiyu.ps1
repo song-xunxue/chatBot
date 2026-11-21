@@ -5,6 +5,8 @@
 #   2026-10-26 修：参数改成一整行、路径显式加引号（QQ 路径含空格被拆开过）
 #   2026-11-01 改：①删除"0.5 恢复看护任务"段（用户立规两栈不自启动，启动器不再 Enable 计划任务）；
 #               ②尾部新增自检汇总（redis PING/server+onebot/NapCat HTTP 3000 逐项核验）
+#   2026-11-21 加：1.5 段接入共用 Ollama 启动器（11434 离线自动无窗拉起，幂等；本栈 LOCAL_LLM 前置）
+#               + 自检汇总补 Ollama 行（与 V3.0-local 启动器对齐）
 # 用法：
 #   双击桌面「大肥鱼 启动器」，可重复执行。
 # 日志：
@@ -60,6 +62,12 @@ for ($i = 0; $i -lt 15; $i++) {
 }
 Write-SvcLog $LogPath 'redis' ("PING: {0}" -f ($(if ($pong -match 'PONG') { 'PONG 就绪' } else { '未通，停止后续启动' })))
 if ($pong -notmatch 'PONG') { exit 1 }
+
+# 1.5 Ollama 11434（2026-11-21 加：两栈共用单实例，幂等已在线跳过；独立进程调用防子脚本
+#     exit 把本启动器一起带崩；失败不阻塞启动——server 对 Ollama 离线有降级路径）
+& 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -ExecutionPolicy Bypass `
+    -File (Join-Path $Root 'scripts\start-ollama.ps1')
+Write-SvcLog $LogPath 'ollama' $(if ($LASTEXITCODE -eq 0) { 'Ollama 11434 就绪' } else { "Ollama 启动器返回 $LASTEXITCODE(本地 LLM 暂不可用,不阻塞启动)" })
 
 # 2.server 8081
 if (Test-SvcPort 8081) {
@@ -118,6 +126,7 @@ try {
     else { Write-SvcLog $LogPath 'check' 'server 8081   : 服务在但 onebot 未连' }
 } catch { Write-SvcLog $LogPath 'check' 'server 8081   : FAIL(未响应)' }
 Write-SvcLog $LogPath 'check' $(if (Test-SvcPort 3000) { 'NapCat 3000   : OK' } else { 'NapCat 3000   : FAIL(HTTP 未监听)' })
+Write-SvcLog $LogPath 'check' $(if (Test-SvcPort 11434) { 'Ollama 11434  : OK' } else { 'Ollama 11434  : FAIL(启动器未能拉起,详见 logs\ollama.err.log)' })
 Write-SvcLog $LogPath 'done' '=== 大肥鱼 全部就绪 ==='
 exit 0
 }
