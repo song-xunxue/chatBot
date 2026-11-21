@@ -114,15 +114,21 @@ async def test_worldbook_mode_inject_anchors(monkeypatch, fake_redis):
 
 
 async def test_worldbook_miss_no_inject(monkeypatch, fake_redis):
-    """未命中 trigger 条目不注入;always 仍注入;hit_ids 只含候选"""
+    """未命中 trigger 条目不注入;always 仍注入;hit_ids 只含候选。
+    2026-11-12 修:created_ts 须显式钉 3 天前——不钉时 __post_init__ 自盖 now,
+    构造→渲染跨毫秒即出「（刚刚）」标注,期望值抖动(批次2 P0-5 同坑,与上方 anchors 测试同模式)"""
     monkeypatch.setattr(settings, "memory_mode", "worldbook")
+    import time as _time
+    _ts3d = int(_time.time() * 1000) - 3 * 86_400_000
     await worldbook_store.upsert_entry(fake_redis,
-                                       _e("wb_m", keys=["下雨"], content="下雨相关"))
+                                       _e("wb_m", keys=["下雨"], content="下雨相关",
+                                          created_ts=_ts3d))
     await worldbook_store.upsert_entry(fake_redis,
-                                       _e("wb_p", mode="always", content="常驻", position="tail"))
+                                       _e("wb_p", mode="always", content="常驻", position="tail",
+                                          created_ts=_ts3d))
     ctx = _ctx("今天好热")
     await stage_memory_retrieve(ctx, fake_redis)
-    assert ctx.worldbook_sections == {"tail": "- 常驻"}
+    assert ctx.worldbook_sections == {"tail": "- 常驻（3天前）"}
     assert ctx.memory_meta["worldbook_injected"] == ["wb_p"]
 
 

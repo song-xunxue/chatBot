@@ -17,6 +17,9 @@ from memory.coordinator import MemoryCoordinator
 async def test_retrieve_bm25_recall(fake_redis, monkeypatch):
     """retrieve:放入 long-term,BM25 rank 召回命中 query 的条目"""
     monkeypatch.setattr(settings, "memory_weighted_sample", False)   # 确定性便于断言
+    # 2026-11-12 钉纯 BM25:本机 .env 已配 ollama embedding,不钉则向量重排真实生效,
+    # bge-m3 对弱相关文本也给小正相似度(sim>0 即进 RRF),m2 会被语义扩召回混进来
+    monkeypatch.setattr("llm.embedding.get_embedding_provider", lambda name="": None)
     coord = MemoryCoordinator(fake_redis, llm_provider=None)
     await store.upsert_long_term(fake_redis, "u1", MemoryItem(id="m1", content="用户喜欢猫"))
     await store.upsert_long_term(fake_redis, "u1", MemoryItem(id="m2", content="今天天气不错"))

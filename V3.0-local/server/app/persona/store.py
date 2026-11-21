@@ -7,6 +7,11 @@ Redis 为权威源,启动时从文件重建索引;写入顺序 Redis→文件,�
 2026-06-27
 变更说明：
   1. M2 从 V1.0 移植 persona store 到 V2.0(零业务改动;含 snapshot/rollback 反推快照为 M3 预留)
+
+2026-11-12
+变更说明：
+  1. set_persona 写盘前清洗 user_alias(单行化,取首个非空行)——卡上直接改属性再存的路径
+     (称呼学习/反推合并/面板部分更新)不经过 PersonaCard.__post_init__,在此收口双保险
 """
 import json
 import logging
@@ -50,6 +55,7 @@ async def get_persona(redis: Redis, persona_id: str) -> PersonaCard | None:
 async def set_persona(redis: Redis, card: PersonaCard) -> None:
     """写入人设:Redis(SET + SADD index) + 文件双写(文件失败仅告警)"""
     card.updated_ts = int(time.time() * 1000)
+    card.user_alias = PersonaCard.sanitize_alias(card.user_alias)   # 2026-11-12 单行清洗(双保险)
     payload = json.dumps(card.to_dict(), ensure_ascii=False)
     await redis.set(_K_PERSONA.format(pid=card.id), payload)
     await redis.sadd(_K_INDEX, card.id)

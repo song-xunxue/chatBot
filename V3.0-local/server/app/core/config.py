@@ -52,6 +52,12 @@ V2.0 重点是 QQ 官方机器人(Webhook)接入,凭证只需 2 个:
 变更说明：
   1. 世界书式记忆(docs/09):新增 memory_mode(legacy|worldbook,默认 legacy 行为不变)、
      worldbook_budget(2000)/worldbook_max_entries(12)/worldbook_recall_topup(3)
+
+2026-11-12
+变更说明：
+  1. memory_embedding_provider 默认 glm→空:GLM key 随 vision 切 DeepSeek 从 .env 移除后,
+     代码默认仍是 glm,每次记忆检索刷「glm_api_key 未配置,降级纯 BM25」告警(向量召回实际
+     早已降级,行为不变只清告警);要恢复向量召回显式配 provider+key
 """
 from pathlib import Path
 
@@ -145,7 +151,9 @@ class Settings(BaseSettings):
     memory_consolidate_importance: float = 0.6  # 巩固提炼 fact 的最低 importance(低于则丢弃)
     memory_episodic_keep: int = 20  # episodic 保留条数(超则清理最旧,睡眠巩固触发)
     # 向量语义检索(2026-07-07 记忆优化阶段1:激活向量检索,BM25+向量 RRF 融合)
-    memory_embedding_provider: str = "glm"  # embedding provider(glm/空=禁用,降级纯 BM25)
+    memory_embedding_provider: str = ""  # embedding provider(glm/空=禁用,降级纯 BM25);
+    # 2026-11-12 默认 glm→空:GLM key 随 vision 切 DeepSeek 已从 .env 移除,默认 glm 致
+    # 每次检索刷「glm_api_key 未配置」告警;要恢复向量召回显式配 provider+key(如后续接 Ollama)
     memory_embedding_model: str = "embedding-3"  # GLM embedding-3(2048 维)
     memory_embedding_sim_threshold: float = 0.85  # 语义去重 cosine 阈值(>= 视为重复,替 Jaccard)
     # 世界书式记忆(docs/09,2026-10-26):legacy=现行全量摘要注入(默认,验收后再切) /

@@ -160,7 +160,11 @@ def sample_weighted(ranked: list[tuple[float, MemoryItem]], top_k: int,
 
 # ===== 向量检索工具(2026-07-07 记忆优化:cosine 相似度 + RRF 融合)=====
 def cosine_similarity(a: list[float], b: list[float]) -> float:
-    """零依赖 cosine 相似度:点积/(模×模);任一为零向量返回 0(供语义去重/向量 rank)"""
+    """零依赖 cosine 相似度:点积/(模×模);任一为零向量返回 0(供语义去重/向量 rank)。
+    2026-11-12 维度防线:长度不符返回 0——zip 会静默截断出垃圾相似度(换 embedding
+    provider 后新旧维度不一致的存量向量混算即此场景),宁可 0 不可错。"""
+    if len(a) != len(b):
+        return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))

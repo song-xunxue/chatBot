@@ -17,6 +17,13 @@ summarize(对话摘要) + reflect(反思归纳) + extract_facts(事实抽取带 
 2026-07-07
 变更说明：
   1. 记忆优化阶段2:新增 extract_facts_batch(多轮批量提取,替每轮单条降 LLM 成本,带防幻觉)
+
+2026-11-12
+变更说明：
+  1. 称呼防御 _alias_label:多行称呼截断取首个非空行——11-03 人设卡 user_alias 被写入三行
+     变体列表("君\\n阿君\\n夫君"),多行原样进提取/摘要/巩固 prompt,LLM 粘行产出「君阿君夫君」
+     污染 core/long 事实(26 条)并经 rebuild 带入世界书。根修在 PersonaCard 清洗,此处兜底
+     非卡片来源的调用(summarize/extract_facts_batch/consolidate_facts 三处消费点)
 """
 import logging
 import re
@@ -28,13 +35,23 @@ logger = logging.getLogger(__name__)
 _VALID_CATEGORIES = ("fact", "preference", "relationship", "event", "personality")
 
 
+def _alias_label(user_alias: str, fallback: str) -> str:
+    """称呼防御(2026-11-12):多行/含换行称呼截断取首个非空行,空则回退 fallback。
+    详见头部变更日志——多行称呼原样进 prompt 会让 LLM 粘行输出错误称呼污染记忆"""
+    for seg in str(user_alias or "").splitlines():
+        seg = seg.strip()
+        if seg:
+            return seg
+    return fallback
+
+
 async def summarize(messages: list, llm: LLMProvider | None, model: str = "",
                     user_alias: str = "") -> str:
     """把若干轮对话摘要为一句/段(写入 Episodic 层)。
     user_alias(2026-07-07 拟人化):非空时用具体称呼代"用户"。"""
     if not llm:
         return _heuristic_summary(messages)
-    label = (user_alias or "").strip() or "用户"
+    label = _alias_label(user_alias, "用户")
     # 2026-11-08 P0-2(摘要覆盖率 25%→100%):去掉 messages[-6:] 硬截——24 条 span 全量入摘要
     # (每条 200 字限长控 token,总量 ~5KB 在 LLM 上下文内;原截断致 75% 对话永远进不了情景记忆)
     dialog = "\n".join(
@@ -116,8 +133,8 @@ async def extract_facts_batch(messages: list, llm: LLMProvider | None,
     # 为空时旧版兜底"用户",LLM 照着 prompt 里的"用户"示例输出了一堆"用户/TA"系统腔记忆
     # (世界书条目直搬记忆原文,连带污染;实测条目含"用户提示自己一直熬夜"等)。现改为
     # 兜底"他"并在称呼铁律里明确禁「用户」「TA」,防复发
-    label = (user_alias or "").strip() or "对方"
-    addr = (user_alias or "").strip() or "他"   # 记录内容里对对方的称呼(alias 有值用专属称呼)
+    label = _alias_label(user_alias, "对方")
+    addr = _alias_label(user_alias, "他")   # 记录内容里对对方的称呼(alias 有值用专属称呼)
     # 格式化多轮对话(span 全量入抽取,每条 200 字限长控 token;user→label,assistant→角色)
     # 2026-11-08 P0-2(review #4):去掉 [-12:] 硬截——P1-8 改真实轮计数后 span 可能超 12 条,
     # 硬截会重演 A2 覆盖率漏洞;窗口大小由调用方(extract_n)决定,编码层不再二次截断
@@ -192,7 +209,7 @@ async def consolidate_facts(episodic_summaries: list[str], llm: LLMProvider | No
     返回 [{content, importance, emotion, category}, ...];无 LLM 或失败返回空。"""
     if not llm or not episodic_summaries:
         return []
-    label = (user_alias or "").strip() or "用户"
+    label = _alias_label(user_alias, "用户")
     joined = "\n".join(f"- {s}" for s in episodic_summaries[-20:])   # 最近 20 条摘要,控 token
     prompt = (
         f"你在为【角色本人】整理长期记忆。以下是角色与{label}若干段对话的情景摘要。"

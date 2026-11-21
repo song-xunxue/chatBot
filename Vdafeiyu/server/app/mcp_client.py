@@ -18,6 +18,11 @@ stdio 启动子进程 server(command+args);sse 连远程 server(url)。
   shell=False 直接 spawn 裸名/直接 .cmd 都不可靠——探测到即自动 cmd /c 包裹(配置写
   "command":"npx" 即可,无需手写 ["cmd","/c","npx",...])。
 
+2026-11-20
+变更说明:
+  1. connect_all 握手限时(_CONNECT_TIMEOUT=15s):uvx 冷缓存阻塞网络拉包会无限卡死
+     server 启动(11-20 实测悬挂),超时隔离跳过并 stop() 释放 owner task
+
 日期: 2026-06-28
 
 2026-06-28
@@ -41,6 +46,10 @@ from pathlib import Path
 from tools.base import Tool
 
 logger = logging.getLogger(__name__)
+
+# 单 server 握手限时秒(2026-11-20):uvx/npx 类启动器冷缓存阻塞网络拉包时,无超时会卡死
+# 整个 server 启动;超时隔离跳过,fetch 工具缺失只降级不致命
+_CONNECT_TIMEOUT = 15.0
 
 # Windows 下需要 cmd /c 包裹的裸名 CLI(npm 系垫片是 .cmd 批处理,不能直接 spawn)
 _WIN_CMD_SHIMS = {"npx", "npm", "pnpm", "yarn", "tsc", "ng"}
@@ -165,7 +174,10 @@ class MCPClient:
 
     async def connect_all(self, servers: list[dict], registry) -> int:
         """连所有 MCP server,discover tools 注册到 registry。返回成功连接 server 数。
-        单 server 连接失败隔离(记日志,不影响其他)。"""
+        单 server 连接失败隔离(记日志,不影响其他)。
+        2026-11-20 握手限时:uvx 类启动器冷缓存时会阻塞在网络拉包上,无超时会卡死
+        整个 server 启动(实测 11-20 启动悬挂于 TickScheduler 之后数十分钟);超时隔离
+        跳过,工具缺失只降级不致命。"""
         connected = 0
         for cfg in servers:
             name = cfg.get("name") or cfg.get("command") or "mcp"
@@ -181,9 +193,19 @@ class MCPClient:
                     params = StdioServerParameters(command=command, args=args, env=cfg.get("env"))
                     ctx_factory = lambda p=params: stdio_client(p)  # noqa: E731
                 conn = _ServerConnection(name, ctx_factory)
-                await conn.start()
+
+                async def _handshake(c=conn):
+                    await c.start()
+                    return await c.list_tools()
+
+                try:
+                    tools = await asyncio.wait_for(_handshake(), timeout=_CONNECT_TIMEOUT)
+                except asyncio.TimeoutError:
+                    logger.warning("MCP server %s 连接超时(%ss),隔离跳过(不阻塞启动)",
+                                   name, _CONNECT_TIMEOUT)
+                    await conn.stop()   # 释放 owner task,防半死连接残留
+                    continue
                 self._conns[name] = conn
-                tools = await conn.list_tools()
                 for t in tools.tools:
                     registry.register(_MCPRemoteTool(name, t.name, t.description, t.inputSchema, self))
                     self._tool_owner[t.name] = name

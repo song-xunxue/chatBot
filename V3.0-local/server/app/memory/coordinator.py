@@ -20,6 +20,12 @@ per-oid 锁(RMW 一致性)、上限淘汰+物理清理、单例双检锁+初始�
   1. 世界书同步(docs/09 §3):_upsert_fact_dedup 新建/合并分支后 _sync_worldbook(幂等
      upsert source=memory|diary|dream|roleplay 条目);on_turn_complete 的 episodic 摘要
      落库后 sync_episodic(source=summary)。legacy 模式也同步——切 MEMORY_MODE 时数据已就绪
+
+2026-11-12
+变更说明：
+  1. 向量维度防线(为接 Ollama bge-m3 铺路):_embedding_rerank 与 _upsert_fact_dedup
+     对 redis 存量向量做维度校验——维度不符(换 embedding provider 后旧向量)按缺失
+     处理懒补覆盖,防新旧维度 zip 截断出垃圾相似度(重排乱序/去重假阳性误合并记忆)
 """
 import asyncio
 import logging
@@ -153,8 +159,11 @@ class MemoryCoordinator:
                 return ranked_bm25
             mids = [m.id for m in long_all]
             vec_map = await store.get_vecs_bulk(self.redis, oid, mids)
-            # 懒 embed:无 vec 的候选现场补(写存,后续命中)
-            missing = [m for m in long_all if m.id not in vec_map]
+            # 懒 embed:无 vec 或维度不符的候选现场补并覆盖写存(后续命中)。
+            # 2026-11-12 维度防线:维度不符=换 embedding provider 后的旧存量向量,
+            # 与新模型向量混算 cosine 会被 zip 截断出垃圾相似度——按缺失处理重嵌入覆盖
+            missing = [m for m in long_all
+                       if m.id not in vec_map or len(vec_map[m.id]) != len(query_vec)]
             if missing:
                 new_vecs = await provider.embed([m.content for m in missing],
                                                 settings.memory_embedding_model)
@@ -461,7 +470,9 @@ class MemoryCoordinator:
             existing_vecs = await store.get_vecs_bulk(self.redis, oid, [m.id for m in existing])
             for m in existing:
                 v = existing_vecs.get(m.id)
-                if v is None:
+                if v is None or len(v) != len(new_vec):
+                    # 2026-11-12 维度防线:维度不符(换 provider 后旧存量)与缺失同样懒补覆盖,
+                    # 防新旧维度混算 zip 截断出假阳性误合并记忆
                     v = await self._embed_fact(m.content)   # 老数据懒补
                     if v:
                         await store.set_vec(self.redis, oid, m.id, v)

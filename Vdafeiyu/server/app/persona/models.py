@@ -21,6 +21,12 @@ Profile/Preferences/Relationship/DialogueExample),
   1. 拟人化:PersonaCard 新增 user_alias 字段(角色对用户的称呼,如"主人")。自动从对话学
      (memory/user_alias.py 正则 + coordinator.on_turn_complete 钩子)/面板可改;renderer/encoder
      用它代替"用户"全链路(【关于X】/示例对话"X:"/记忆抽取 prompt),让记忆与对话用具体称呼更拟人
+
+2026-11-12
+变更说明：
+  1. user_alias 单行清洗:11-03 该字段曾被写入三行变体列表("君\\n阿君\\n夫君"),encoder 把多行
+     称呼原样注入提取 prompt,LLM 粘行输出「君阿君夫君」污染 core/long 事实与世界书 26 条目。
+     __post_init__ 取首个非空行兜底,覆盖构造/from_dict/导入全路径;写盘侧另有 store.set_persona 双保险
 """
 import time
 from dataclasses import dataclass, field, asdict, fields
@@ -124,6 +130,18 @@ class PersonaCard:
             self.created_ts = now
         if not self.updated_ts:
             self.updated_ts = now
+        # 2026-11-12 称呼清洗:user_alias 必须是单行短称呼(详见头部变更日志)
+        self.user_alias = self.sanitize_alias(self.user_alias)
+
+    @staticmethod
+    def sanitize_alias(alias: str) -> str:
+        """user_alias 清洗:多行/含换行输入取首个非空行,全空白返空串。
+        面板手改/导入/学习等路径都可能塞入变体列表,在数据载体层统一收口"""
+        for seg in str(alias or "").splitlines():
+            seg = seg.strip()
+            if seg:
+                return seg
+        return ""
 
     def to_dict(self) -> dict:
         """序列化为可 JSON 化的 dict(嵌套 dataclass 递归展开)"""

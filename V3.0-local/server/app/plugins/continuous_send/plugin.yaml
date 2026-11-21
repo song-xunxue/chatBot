@@ -1,6 +1,6 @@
 name: continuous_send
-version: 0.1.0
-description: 消息分段发送——按换行拆回复成多段逐条下发(多个气泡,像真人微信连发),段间随机间隔模拟打字节奏
+version: 0.2.0
+description: 消息分段发送——按行+句级拆分回复成多段逐条下发(多个气泡,像真人连发),段间按字数模拟打字间隔
 entry: plugin.py
 display_name: 分段发送
 category: 对话处理
@@ -9,9 +9,27 @@ hooks:
   - { name: on_message_out, priority: 400 }
 default_enabled: false
 config_schema:
-  max_segments: { type: number, default: 3 }
-  min_segments: { type: number, default: 2 }
-  interval_min_ms: { type: number, default: 500 }
-  interval_max_ms: { type: number, default: 1500 }
-  reply_delay_min_ms: { type: number, default: 3000 }
-  reply_delay_max_ms: { type: number, default: 5000 }
+  split_mode:
+    type: string
+    default: sentence
+    options:
+      - { value: sentence, label: "句级拆分(行内再按句末标点切,推荐)" }
+      - { value: line, label: "仅按行拆(升级前行为)" }
+    description: "单行回复是否按句切分成多条;模型不带换行时句拆才有效"
+  max_segments: { type: number, default: 3, min: 2, max: 8, description: "最多拆成几段,超过尾部合并(防轰炸)" }
+  min_segments: { type: number, default: 2, min: 1, max: 6, description: "少于此段数不拆,整条单发" }
+  interval_mode:
+    type: string
+    default: typing
+    options:
+      - { value: typing, label: "模拟打字(按段字数,推荐)" }
+      - { value: random, label: "随机区间" }
+      - { value: fixed, label: "固定间隔" }
+    description: "段间延迟模式;typing=按待发段字数对数间隔"
+  interval_min_ms: { type: number, default: 500, min: 0, max: 10000, description: "random 模式区间下限(ms)" }
+  interval_max_ms: { type: number, default: 1500, min: 0, max: 10000, description: "random 模式区间上限(ms)" }
+  interval_fixed_ms: { type: number, default: 450, min: 0, max: 10000, description: "fixed 模式固定间隔(ms)" }
+  typing_min_ms: { type: number, default: 400, min: 0, max: 10000, description: "typing 模式夹取下限(ms)" }
+  typing_max_ms: { type: number, default: 3500, min: 0, max: 10000, description: "typing 模式夹取上限(ms)" }
+  reply_delay_min_ms: { type: number, default: 3000, min: 0, max: 60000, description: "LLM 前思考延迟下限(ms)" }
+  reply_delay_max_ms: { type: number, default: 5000, min: 0, max: 60000, description: "LLM 前思考延迟上限(ms),0=禁用" }
