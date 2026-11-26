@@ -245,6 +245,36 @@ class Settings(BaseSettings):
     breezeblue_daily_limit: int = 40    # 每日合成次数上限(Free 套餐 400 credits≈40 条 50 字)
     breezeblue_tail_silence: float = 1.2  # 语音尾部补静音秒数(结尾余韵,0=关;0.5 不够,2026-11-08 用户反馈"结尾还是太快")
 
+    # 17.2 文生图(2026-11-24 能力工具化第二批·方案一):SiliconFlow Kolors,复用
+    #    SILICONFLOW_API_KEY(零新增账务,Kolors 免费额度);护栏=单次截断+每日次数。
+    #    供 generate_image 工具(tool-loop)与 REST /media/image 共用。
+    image_gen_enable: bool = True       # 生图工具注册总开关(无 key 时工具自然降级提示)
+    image_gen_provider: str = "auto"    # 生图 provider(auto=有硅基 key 走 siliconflow,否则免费 pollinations;/显式 siliconflow 无 key 降级 stub/显式 pollinations)
+    image_gen_model: str = "Kwai-Kolors/Kolors"  # SiliconFlow 文生图模型
+    image_gen_size: str = "1024x1024"   # 生成尺寸(Kolors 支持 1024x1024/768x512 等)
+    image_gen_max_chars: int = 200      # 单次 prompt 截断长度
+    image_gen_daily_limit: int = 20     # 每对象每日生图次数上限(redis 计数;0=不限)
+
+    # 17.3 歌声合成 SVS(2026-11-24 方案一):ACE-Step 本地推理服务(用户单独部署),
+    #    8GB 显存属边际配置——默认关,部署实测后再开(sing_enable=true);未开时 SingTool
+    #    不注册,已注册形态下 provider 失败自动降级 TTS 念白(不假装唱歌)。
+    sing_enable: bool = False           # 唱歌工具注册总开关(默认关:ACE-Step 未部署)
+    sing_provider: str = "acestep"      # 歌声 provider(acestep/stub)
+    sing_api_base: str = "http://127.0.0.1:9873"  # ACE-Step 服务地址(部署时定)
+    sing_model: str = "ACE-Step-v1-3.5B"          # 模型名(透传部署侧)
+    sing_daily_limit: int = 10          # 每对象每日唱歌次数上限(0=不限)
+
+    # 19.大肥鱼↔DSH 通道(2026-11-25):主大肥鱼与 DeepSeek harness 会话(小肥鱼)双向通信。
+    #    链路:DSH 插件(dsh-feiyu-channel) ──stdio MCP──> scripts/feiyu_channel_mcp.py ──HTTP──> REST /channel/*;
+    #    反向(大肥鱼→小肥鱼):harness_* 工具 → 本服务 → DSH 插件的 HTTP 路由(端口每次启动会变,由插件经 MCP 上报)。
+    channel_enable: bool = True         # 通道总开关(REST + 大肥鱼侧 harness_* 工具注册)
+    channel_persona_template_id: str = "channel_template"  # 通道角色模板卡 id(每个小肥鱼会话克隆一张独立卡)
+    channel_dsh_endpoint: str = ""      # DSH 插件路由的静态兜底地址(如 http://127.0.0.1:56274;空=只用插件上报的动态端口)
+    channel_owner_qq: str = ""          # 任务结果推送的 QQ 号(空=不推送;须为纯数字)
+    channel_dispatch_wait_default: int = 180  # 等小肥鱼当面回话的默认秒数(harness_send)
+    channel_inbound_max_chars: int = 2000     # 小肥鱼单条消息入站上限(字符)
+    channel_peer_memory_max_chars: int = 4000  # 小肥鱼上报的记忆摘要上限(字符)
+
     # 18.NapCat 掉线监控(2026-09-15):09-08~15 QQ 登录态失效静默丢 8 天数据的教训。
     #    两级信号:①反向WS连接态 ②QQ 登录态(NapCat WebUI 探测;WS 活着但 QQ 离线
     #    = 事故形态,隧道在消息不到,最隐蔽)。状态供面板横幅轮询(/system/napcat-status)。

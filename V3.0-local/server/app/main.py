@@ -77,6 +77,8 @@ from api.rest_multimodal import router as multimodal_router
 from api.rest_tts import router as tts_router
 from api.rest_training import router as training_router
 from api.rest_sticker import router as sticker_router
+from api.rest_media import router as media_router
+from api.rest_channel import router as channel_router   # 大肥鱼↔DSH 通道(2026-11-25)
 from api.rest_diary import router as diary_router   # dream 插件配套:日记查看/手动补跑(2026-10-26)
 from api.rest_worldbook import router as worldbook_router   # 世界书条目 CRUD/统计/重建(docs/09,2026-10-26)
 
@@ -299,6 +301,8 @@ def create_app() -> FastAPI:
     app.include_router(tts_router)
     app.include_router(training_router)   # 训练前置工具(盲测基准/数据导出,2026-09-12)
     app.include_router(sticker_router)   # sticker_plus 配套:表情包库管理/文字表情渲染(2026-10-25)
+    app.include_router(media_router)     # 媒体动作:生图/发表情包/唱歌(能力工具化第二批,2026-11-24)
+    app.include_router(channel_router)   # 大肥鱼↔DSH 通道:会话登记/入站回合/记忆/派发/任务台账(2026-11-25)
     app.include_router(diary_router)   # dream 插件配套:做梦与日记查看/手动补跑(2026-10-26)
     app.include_router(worldbook_router)   # 世界书条目 CRUD/统计/重建(docs/09,2026-10-26)
     # M7e 静态托管前端构建产物 + SPA history mode 兜底(修子路由刷新 404);dist 不存在则跳过(dev 走 vite proxy)

@@ -1,39 +1,59 @@
 """
-Bot 能力 MCP server(反向暴露,2026-11-08 第二批):
+Bot 能力 MCP server v2(反向暴露,2026-11-08 第一批 / 2026-11-24 第二批扩容):
 把bot面板的能力以 MCP 工具暴露给本机任意 MCP 客户端(如 Claude Code 的 .mcp.json)。
-薄壳设计:全部工具经 HTTP 转发本机面板 REST(localhost:8091),不直连 redis/WS——
+薄壳设计:全部工具经 HTTP 转发本机面板 REST(本栈 8091),不直连 redis/WS——
 server 进程才持有 NapCat 反向 WS 出站通道,本进程只做 REST 转发。
 
-工具清单:
-  get_status()                       bot健康状态(服务/OneBot 连接)
-  get_chat_history(oid, limit)       最近会话消息(默认 20 条)
-  get_mood(oid)                      当前心情值
-  send_message(oid, content)         以bot人设身份发 QQ 消息(写操作!)
+v2 修复(2026-11-24 方案二):
+  - 旧版两份副本字节相同:V3.0-local 栈侧(根 scripts/,本文件)默认 8091 正确,大肥鱼侧(Vdafeiyu/scripts/)则需 8081——两侧现已各自分栈默认,server 名分栈不再冲突
+  - server 名分栈(chatbot-local / chatbot-dafeiyu),同名接入两个栈不再冲突
+v2 新增工具(2026-11-24 能力工具化第二批配套,转发 rest_media/rest_memory/rest_sticker):
+  send_voice_message(oid, text)       以语音条发送(经 takeover send use_tts=true)
+  send_sticker(oid, description)      库内匹配并发表情包(未命中不明发)
+  list_stickers()                     表情包库清单(文件名+描述)
+  get_memory(oid, limit)              长期记忆检索
+  napcat_status()                     NapCat/OneBot 连接态与 QQ 登录态
+  generate_image(oid, prompt)         文生图并发送(走 /media/image,与工具共享每日上限)
+  sing_song(oid, lyrics, style)       歌声合成并发送(sang=false=降级念白,如实转告)
 
-接入(Claude Code .mcp.json / claude mcp add):
-  {"chatbot": {"command": "C:/Users/26904/anaconda3/envs/mychat/python.exe",
-               "args": ["D:/code/Git_Local/ChatBot/scripts/bot_mcp_server.py"]}}
+接入(Claude Code .mcp.json;仓库根 .mcp.json 已配置,不入库):
+  {"chatbot-local": {"command": "C:/Users/26904/anaconda3/envs/mychat/python.exe",
+                       "args": ["D:/code/Git_Local/ChatBot/scripts/bot_mcp_server.py"]}}
 
 日期: 2026-11-08
+
+2026-11-24
+变更说明：
+  1. 方案二:默认 PANEL_BASE 分栈(本副本=8091)+server 名分栈;新增 7 工具
+     (语音条/表情包/库清单/长期记忆/NapCat 状态/生图/唱歌),全部 REST 转发零新链路
 """
 import os
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-PANEL = os.environ.get("PANEL_BASE", "http://127.0.0.1:8091")
+PANEL = os.environ.get("PANEL_BASE", "http://127.0.0.1:8091")   # 本栈 8091(V3.0-local)
 TOKEN = os.environ.get("PANEL_TOKEN", "114507xX")   # 本机使用;换 token 同步环境变量
 
-mcp = FastMCP("chatbot-qingxun")
+mcp = FastMCP("chatbot-local")
 
 
 def _headers() -> dict:
     return {"X-Access-Token": TOKEN}
 
 
+def _forward(method: str, path: str, *, params=None, json=None, timeout: float = 30) -> str:
+    """统一转发:非 200 返回错误摘要(给调用方 LLM 看),成功返回响应文本。"""
+    r = httpx.request(method, f"{PANEL}{path}", headers=_headers(),
+                      params=params, json=json, timeout=timeout)
+    if r.status_code >= 400:
+        return f"失败 HTTP {r.status_code}: {r.text[:300]}"
+    return r.text
+
+
 @mcp.tool()
 def get_status() -> str:
-    """bot bot 健康状态(服务在线/OneBot 连接/QQ 号)"""
+    """bot 健康状态(服务在线/OneBot 连接/QQ 号)"""
     r = httpx.get(f"{PANEL}/health", timeout=8)
     return r.text
 
@@ -66,13 +86,77 @@ def get_mood(oid: str) -> str:
 
 @mcp.tool()
 def send_message(oid: str, content: str) -> str:
-    """以bot的人设身份给某个 QQ 号发一条消息(写操作;content 为要发的文本)"""
+    """以bot的人设身份给某个 QQ 号发一条文本消息(写操作;content 为要发的文本)"""
     r = httpx.post(f"{PANEL}/api/v1/takeover/{oid}/send", headers=_headers(),
                    json={"content": content}, timeout=60)
     if r.status_code != 200:
         return f"发送失败 HTTP {r.status_code}: {r.text[:300]}"
     d = r.json()
     return f"已发送(delivered={d.get('delivered')}, mode={d.get('mode')})"
+
+
+@mcp.tool()
+def send_voice_message(oid: str, text: str) -> str:
+    """以bot的人设身份给某个 QQ 号发一条语音消息(写操作;text 转语音条发出)。
+    适合「念给我听/发语音说」类请求;合成失败会自动回退文本。"""
+    out = _forward("POST", f"/api/v1/takeover/{oid}/send",
+                   json={"content": text, "use_tts": True}, timeout=120)
+    return f"语音条请求结果: {out[:400]}"
+
+
+@mcp.tool()
+def send_sticker(oid: str, description: str) -> str:
+    """从bot的表情包库匹配一张并发给某个 QQ 号(写操作)。description 用简短中文画面描述;
+    库里没有接近的图会返回 matched=false(不乱发),届时改用 send_message 文字表达。"""
+    out = _forward("POST", f"/api/v1/media/sticker?oid={oid}",
+                   json={"description": description}, timeout=30)
+    return out[:400]
+
+
+@mcp.tool()
+def list_stickers(limit: int = 50) -> str:
+    """列bot的表情包库(文件名+描述,默认前 50 条)——挑表情包前可先看库里有啥"""
+    try:
+        items = httpx.get(f"{PANEL}/api/v1/sticker/list", headers=_headers(), timeout=15).json().get("items", [])
+    except Exception as e:
+        return f"查询失败: {e}"
+    out = []
+    for it in items[:limit]:
+        name = it.get("name") or it.get("file") or "?"
+        desc = str(it.get("desc") or it.get("description") or "")[:60]
+        out.append(f"{name}: {desc}" if desc else str(name))
+    return "\n".join(out) if out else "(库为空)"
+
+
+@mcp.tool()
+def get_memory(oid: str, limit: int = 20) -> str:
+    """取bot对某个 QQ 号的长期记忆(事实/偏好/关系等,默认 20 条)"""
+    out = _forward("GET", f"/api/v1/memory/{oid}", params={"limit": limit}, timeout=15)
+    return out[:3000]
+
+
+@mcp.tool()
+def napcat_status() -> str:
+    """NapCat/OneBot 连接态与 QQ 登录态(掉线排查用)"""
+    return _forward("GET", "/api/v1/system/napcat-status", timeout=10)[:800]
+
+
+@mcp.tool()
+def generate_image(oid: str, prompt: str) -> str:
+    """生成一张原创图片并发给某个 QQ 号(写操作;文生图)。prompt 用具体中文画面描述。
+    次数用尽/服务不可用会返回原因;与 bot 自己的生图工具共享每日上限。"""
+    out = _forward("POST", f"/api/v1/media/image?oid={oid}",
+                   json={"prompt": prompt}, timeout=180)
+    return out[:400]
+
+
+@mcp.tool()
+def sing_song(oid: str, lyrics: str, style: str = "") -> str:
+    """唱一段歌词并发语音给某个 QQ 号(写操作)。返回 sang 字段:true=真唱歌,
+    false=歌声服务不可用已降级念白(转告时要如实说明现在还不会唱歌)。"""
+    out = _forward("POST", f"/api/v1/media/sing?oid={oid}",
+                   json={"lyrics": lyrics, "style": style}, timeout=660)
+    return out[:400]
 
 
 if __name__ == "__main__":

@@ -145,3 +145,20 @@ def register_builtin_tools(registry: ToolRegistry, *, web_search_enable: bool = 
     from tools.expressive import SendStickerTool, SendVoiceTool
     registry.register(SendVoiceTool())
     registry.register(SendStickerTool())
+    # 生成类工具(2026-11-24 能力工具化第二批·方案一:生图/唱歌;各自总开关门控)
+    from core.config import settings
+    if settings.image_gen_enable:
+        from tools.generative import ImageGenTool
+        registry.register(ImageGenTool())
+    if settings.sing_enable:
+        from tools.generative import SingTool
+        registry.register(SingTool())
+    # 通道工具(2026-11-25 大肥鱼↔DSH:认识小肥鱼/翻记忆/问话/派活/查进度;进程级注册,QQ 与通道两侧可见)
+    if settings.channel_enable:
+        from tools.channel import (HarnessDispatch, HarnessListSessions, HarnessReadMemory,
+                                   HarnessSend, HarnessTaskStatus)
+        registry.register(HarnessListSessions())
+        registry.register(HarnessReadMemory())
+        registry.register(HarnessSend())
+        registry.register(HarnessDispatch())
+        registry.register(HarnessTaskStatus())

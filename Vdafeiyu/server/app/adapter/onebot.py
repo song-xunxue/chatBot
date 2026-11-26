@@ -117,6 +117,22 @@ class OnebotAdapter:
             raise RuntimeError(f"onebot 发语音失败: {r}")
         return {"delivered": True, "mode": "onebot_voice", "response": r}
 
+    async def send_image(self, oid: str, image_bytes: bytes, *, msg_id: str = "",
+                         msg_seq: int = 1, content: str = "") -> dict:
+        """发任意图片(2026-11-24 生图/媒体能力新增):image 段(base64)直发,
+        可选附文段同条;gif/png/jpg 都由 NapCat 直传。表情包 token 翻译层之外的第一条
+        通用图片出站路径(生图工具/REST media 端点共用)。"""
+        b64 = base64.b64encode(image_bytes).decode()
+        segs = []
+        if content:
+            segs.append({"type": "text", "data": {"text": content}})
+        segs.append({"type": "image", "data": {"file": f"base64://{b64}"}})
+        r = await ws_client.call_action("send_private_msg",
+                                        {"user_id": int(oid), "message": segs})
+        if not r or r.get("status") != "ok":
+            raise RuntimeError(f"onebot 发图片失败: {r}")
+        return {"delivered": True, "mode": "onebot_image", "response": r}
+
     async def init(self) -> None:
         pass   # WS 通道由 ws_client 路由被动建立(NapCat 连入),无需主动初始化
 

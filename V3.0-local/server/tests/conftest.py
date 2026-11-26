@@ -67,12 +67,12 @@ def fake_redis():
 
 
 class _RecordingAdapter:
-    """统一出站替身:记录 send_text/send_voice 调用;fail_on 控制抛异常(测降级分支)。
+    """统一出站替身:记录 send_text/send_voice/send_image 调用;fail_on 控制抛异常(测降级分支)。
     monkeypatch 注入 adapter._current(get_current_adapter 见非 None 直接返回)。"""
 
     def __init__(self):
         self.sent: list[tuple] = []     # (kind, oid, content, msg_id, msg_seq, extra)
-        self.fail_on: str | None = None  # "text"/"voice"/"all" 时对应调用抛 RuntimeError
+        self.fail_on: str | None = None  # "text"/"voice"/"image"/"all" 时对应调用抛 RuntimeError
 
     def _maybe_raise(self, kind: str) -> None:
         if self.fail_on in (kind, "all"):
@@ -87,6 +87,12 @@ class _RecordingAdapter:
         self._maybe_raise("voice")
         self.sent.append(("voice", oid, audio_bytes, msg_id, msg_seq, content))
         return {"delivered": True, "mode": "fake_voice"}
+
+    async def send_image(self, oid, image_bytes, *, msg_id="", msg_seq=1, content=""):
+        # 2026-11-24 生图能力(方案一):出站契约新增 send_image,替身同步记录
+        self._maybe_raise("image")
+        self.sent.append(("image", oid, image_bytes, msg_id, msg_seq, content))
+        return {"delivered": True, "mode": "fake_image"}
 
     async def init(self):
         pass

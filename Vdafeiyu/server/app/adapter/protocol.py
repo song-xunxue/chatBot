@@ -28,6 +28,12 @@ class PlatformAdapter(Protocol):
         失败抛异常,调用方降级文本。"""
         ...
 
+    async def send_image(self, oid: str, image_bytes: bytes, *, msg_id: str = "",
+                         msg_seq: int = 1, content: str = "") -> dict:
+        """发任意图片(gif/png/jpg bytes;2026-11-24 生图能力新增——此前出站图片只有
+        表情包 token 翻译层内部硬编码一条路)。失败抛异常,调用方降级文本。"""
+        ...
+
     async def init(self) -> None:
         """启动(httpx 客户端/WS 通道等)"""
         ...
