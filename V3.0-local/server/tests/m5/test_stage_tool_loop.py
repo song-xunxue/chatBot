@@ -77,3 +77,37 @@ async def test_pipeline_tool_loop_disabled_falls_back(fake_redis, make_provider,
     async for _ in run_stream(ctx):
         pass
     assert ctx.reply_text == "stream-reply"
+
+
+async def test_tool_loop_path_injects_memory_block(fake_redis, make_provider, monkeypatch):
+    """回归锁定(2026-11-25 重大修复):tool-loop 路径(线上恒走)的 system 消息必须带 memory_block。
+    事故:stage_tool_loop 只传 ctx.system_prompt,长期/核心/情景记忆被检索、计访问、参与评分回流,
+    却从未进 prompt——流式路径 stage_build_messages 才拼 memory_block,而流式路径只在无工具时走。"""
+    from memory.coordinator import get_memory_coordinator, reset_coordinator
+    monkeypatch.setattr(redis_client, "_redis", fake_redis)
+    await mood_service.seed_default_kinds(fake_redis)
+    # 协调器是进程级单例(绑定首次见到的那只 redis):重置后经管线同款入口取,事实与检索同源
+    reset_coordinator()
+    coord = await get_memory_coordinator()
+    await coord.upsert_fact("u1", {"content": "对方养了一只叫团子的橘猫", "category": "fact",
+                                   "importance": 0.9, "emotion": 0.0})
+    monkeypatch.setattr(settings, "tool_loop_enable", True)
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "memory_mode", "legacy")   # 本测钉 legacy 的 memory_block 路径(栈 .env 可能是 worldbook)
+    fresh = ToolRegistry()
+    fresh.register(_NoteTool())
+    monkeypatch.setattr("tools.get_tool_registry", lambda: fresh)
+    p = make_provider([LLMResponse(text="记着呢")])
+    monkeypatch.setattr("pipeline.stages.get_provider", lambda n: p)
+
+    ctx = MessageContext(object_id="u1", user_text="我家猫今天干嘛了")
+    async for _ in run_stream(ctx):
+        pass
+    # 事实须被召回并进入 tool-loop 的 system 消息(与流式路径同一组装口径;provider 收到的是序列化 dict)
+    assert "团子" in ctx.memory_block, "记忆未被召回(前置条件不成立,测试无效)"
+    system_msgs = [m for m in p.calls[0]["messages"] if m.get("role") == "system"]
+    assert system_msgs, "tool-loop 路径没有 system 消息"
+    assert "团子" in system_msgs[0]["content"], "tool-loop 路径漏注入 memory_block"
+    # 输出契约仍置于 system 末尾(与流式路径一致,压制记忆/心情里的风格诱导)
+    from persona.renderer import OUTPUT_CONTRACT
+    assert system_msgs[0]["content"].endswith(OUTPUT_CONTRACT)

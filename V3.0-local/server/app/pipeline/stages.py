@@ -209,7 +209,13 @@ async def stage_tool_loop(ctx: MessageContext, redis: Redis) -> str | None:
     provider = get_provider(ctx.provider_name)
     tctx = ToolContext(redis, object_id=ctx.object_id)
     try:
-        return await run_tool_loop(provider, ctx.system_prompt, ctx.user_text,
+        # 2026-11-25 修(重大):system 消息改用 stage_build_messages 组装(与流式路径同口径)——
+        # 原版只传 ctx.system_prompt,漏掉 memory_block 与 worldbook sections:记忆被检索、计访问、
+        # 参与评分回流,却从未进 prompt。流式路径(唯一拼它们的地方)只在「无注册工具」时才走,而自研
+        # 工具恒注册,线上实际恒走 tool-loop → 长期/核心/情景记忆与 MEMORY_MODE=worldbook 对回复零影响
+        composed = await stage_build_messages(ctx)
+        system_prompt = composed[0].content if composed and composed[0].role == "system" else ""
+        return await run_tool_loop(provider, system_prompt, ctx.user_text,
                                    ctx.history, registry, tctx,
                                    model=ctx.model, max_iterations=settings.tool_loop_max_iterations)
     except Exception as e:

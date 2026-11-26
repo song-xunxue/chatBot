@@ -202,3 +202,53 @@ async def test_worldbook_inject_failure_soft(monkeypatch, fake_redis):
     ctx = _ctx()
     await stage_memory_retrieve(ctx, fake_redis)   # 不应抛
     assert ctx.worldbook_sections == {}
+
+
+# ================ tool-loop 路径注入(2026-11-25 重大修复回归) ================
+
+async def test_worldbook_sections_reach_tool_loop(monkeypatch, fake_redis):
+    """回归锁定(2026-11-25):worldbook sections 须经 stage_tool_loop 进入模型的 system 消息。
+    事故:stage_tool_loop 只传 ctx.system_prompt,而 sections 只在流式路径 stage_build_messages 拼装——
+    自研工具恒注册,线上恒走 tool-loop,MEMORY_MODE 切 worldbook 后世界书对回复实际零影响"""
+    import time as _time
+    from llm.base import LLMResponse
+    from pipeline.stages import stage_tool_loop
+    from tools.base import Tool, ToolRegistry
+    monkeypatch.setattr(settings, "memory_mode", "worldbook")
+    monkeypatch.setattr(settings, "tool_loop_enable", True)   # 覆盖 autouse 的 _disable_tool_loop
+    _ts3d = int(_time.time() * 1000) - 3 * 86_400_000
+    await worldbook_store.upsert_entry(
+        fake_redis, _e("wb_a", mode="always", content="常驻条目甲", created_ts=_ts3d))
+
+    class _Noop(Tool):
+        name = "wb_noop"
+        description = "占位工具(只为让 tool-loop 生效)"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self, args, ctx):
+            return "ok"
+
+    fresh = ToolRegistry()
+    fresh.register(_Noop())
+    monkeypatch.setattr("tools.get_tool_registry", lambda: fresh)
+
+    class _P:
+        name = "mock"
+
+        def __init__(self):
+            self.calls = []
+
+        async def chat_with_tools(self, messages, model="", tools=None, tool_choice="auto"):
+            self.calls.append(messages)
+            return LLMResponse(text="好")
+
+    p = _P()
+    monkeypatch.setattr("pipeline.stages.get_provider", lambda n: p)
+    ctx = _ctx("今天好热")
+    ctx.system_prompt = "人设A"
+    await stage_memory_retrieve(ctx, fake_redis)
+    assert "常驻条目甲" in "".join((ctx.worldbook_sections or {}).values()), "世界书未命中(前置条件不成立)"
+    assert await stage_tool_loop(ctx, fake_redis) == "好"
+    sysc = [m for m in p.calls[0] if m.get("role") == "system"][0]["content"]
+    assert "常驻条目甲" in sysc, "tool-loop 路径漏注入 worldbook sections"
+    assert sysc.endswith(OUTPUT_CONTRACT)
