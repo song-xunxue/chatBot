@@ -9,7 +9,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 通道 MCP server（项目对外唯一接口） | ✅ 双栈落地，`scripts/feiyu_channel_mcp.py`（大肥鱼栈）+ 仓库根 `scripts/`（V3.0-local 栈） |
+| 通道 MCP server（项目对外唯一接口） | ✅ 双栈落地，两栈 `scripts/feiyu_channel_mcp.py` 各一份且逐字一致（按脚本所在栈自动判面板端口/server 名，2026-11-26） |
 | 通道服务 + REST + 大肥鱼侧 `harness_*` 工具 | ✅ 双栈落地，21 条单测/栈；真实 LLM 实测两轮对话通过 |
 | DSH 兼容插件 `dsh-feiyu-channel` | ✅ 独立仓库 `D:\code\Git_Local\dsh-feiyu-channel`，自检 13/13（含真实 MCP 端到端）；**未安装进 DSH** |
 | 顺带修掉的存量重大缺陷 | ✅ tool-loop 路径不注入记忆（双栈），见 §7 |

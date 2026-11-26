@@ -12,6 +12,11 @@
 2026-11-24
 变更说明：
   1. 新建:media 三端点(反向 MCP v2 的 send_sticker/generate_image/sing_song 转发目标)
+
+2026-11-26
+变更说明：
+  1. 功能开关门控:image/sing 端点与 tool-loop 侧的工具注册同口径(tools/builtin)——
+     image_gen_enable / sing_enable 关着时端点返 404,关着的功能不对外暴露,也不占每日额度
 """
 import logging
 
@@ -25,6 +30,12 @@ router = APIRouter(prefix="/api/v1", tags=["media"])
 
 # 每日护栏键命名空间与工具层(tools/generative._daily_limit_hit)一致,REST 与 tool-loop 共享额度
 _NS = {"image": "imagegen", "sing": "sing"}
+
+
+async def _require_enabled(enabled: bool, name: str) -> None:
+    """功能开关门控:与 tools/builtin 的工具注册同口径,关着的功能 REST 也不开放(404)"""
+    if not enabled:
+        raise HTTPException(status_code=404, detail=f"{name}未启用(功能开关关闭)")
 
 
 async def _require_oid(oid: str) -> None:
@@ -49,13 +60,15 @@ async def _limit_guard(redis, ns: str, limit: int) -> None:
 
 @router.post("/media/image", dependencies=[Depends(verify_token)])
 async def media_image(oid: str, body: dict = Body(default={})):
-    """文生图并发送。body: {prompt}。返回 {delivered, bytes, model}。"""
+    """文生图并发送。body: {prompt}。返回 {delivered, bytes, model}。
+    image_gen_enable 关 → 404(与 generate_image 工具的注册门控同口径)"""
+    from core.config import settings
+    from modality.image_gen import get_image_gen
+    await _require_enabled(settings.image_gen_enable, "文生图")
     await _require_oid(oid)
     prompt = (body.get("prompt") or "").strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt required")
-    from core.config import settings
-    from modality.image_gen import get_image_gen
     redis = await get_redis()
     await _limit_guard(redis, _NS["image"], settings.image_gen_daily_limit)
     try:
@@ -92,14 +105,16 @@ async def media_sticker(oid: str, body: dict = Body(default={})):
 
 @router.post("/media/sing", dependencies=[Depends(verify_token)])
 async def media_sing(oid: str, body: dict = Body(default={})):
-    """歌声合成并发送。body: {lyrics, style?}。歌声不可用时自动降级念白(sang=false 如实标注)。"""
+    """歌声合成并发送。body: {lyrics, style?}。歌声不可用时自动降级念白(sang=false 如实标注)。
+    sing_enable 关 → 404(与 sing_song 工具的注册门控同口径)"""
+    from core.config import settings
+    from modality.sing import get_singing
+    await _require_enabled(settings.sing_enable, "唱歌")
     await _require_oid(oid)
     lyrics = (body.get("lyrics") or "").strip()
     style = (body.get("style") or "").strip()
     if not lyrics:
         raise HTTPException(status_code=400, detail="lyrics required")
-    from core.config import settings
-    from modality.sing import get_singing
     redis = await get_redis()
     await _limit_guard(redis, _NS["sing"], settings.sing_daily_limit)
     try:

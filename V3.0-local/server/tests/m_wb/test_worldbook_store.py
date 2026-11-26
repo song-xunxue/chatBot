@@ -1,13 +1,19 @@
 """
 worldbook_store 存储层单测(fakeredis):CRUD roundtrip(keys JSON 化)/部分更新保留字段/
 删除清索引/by_ref 幂等/注入记账+跨日滚动/统计/自动同步(memory 幂等、diary→dream 分流、
-core→always、episodic→summary)/遗忘恢复同步/rebuild 幂等与 manual 保留/dry-run 不写。
+core→always、episodic→summary)/遗忘恢复同步/rebuild 幂等与 manual 保留/dry-run 不写/
+记忆事件总线接线(扩展登记、coordinator 写入经事件到条目、面板手动编辑刷新条目)。
 
 日期: 2026-10-26
 
 2026-10-26
 变更说明:
   1. 新增:存储层全路径单测
+
+2026-11-26
+变更说明:
+  1. 新增「记忆事件总线接线」一节:世界书同步由共用核心内联调用改为 memory/hooks 事件
+     (stack_extensions 登记 / coordinator 写入经事件到条目 / 手动新增与编辑刷新条目)
 """
 import time
 
@@ -301,3 +307,71 @@ async def test_rebuild_dry_run_no_write(fake_redis):
     r = await worldbook_store.rebuild_auto(fake_redis, ["10001"], dry_run=True)
     assert r["created"] == 1 and r["disabled"] == 0
     assert await worldbook_store.list_entries(fake_redis) == []
+
+
+# ================ 记忆事件总线接线(2026-11-26,共用核心经 memory/hooks 解耦) ================
+
+async def test_stack_extensions_registers_worldbook_listeners():
+    """本栈的扩展登记模块把世界书同步挂上事件总线 + 登记 worldbook 注入策略"""
+    from memory import hooks, worldbook_runtime
+    hooks.reset_for_tests()
+    assert hooks.get_memory_injector("worldbook") is worldbook_runtime.inject
+    names = {e: [getattr(f, "__name__", "") for f in fns] for e, fns in hooks._listeners.items()}
+    assert set(names) == {"fact_upserted", "episodic_appended", "reflection_appended", "fact_forgotten"}
+    assert len(names["fact_upserted"]) == 1            # 幂等:多次 register 不重复订阅
+    hooks.reset_for_tests()
+
+
+async def test_coordinator_writes_reach_worldbook_via_events(fake_redis):
+    """coordinator 写记忆 → 事件总线 → 世界书条目(原内联调用的行为保持):
+    新建建条目 / 去重合并刷新同一条目不重复建 / 遗忘置 enabled=false(不物理删)。
+    llm_provider=None → 无向量 → 走 Jaccard 降级去重分支"""
+    from memory import store as mem_store
+    from memory.coordinator import MemoryCoordinator
+
+    c = MemoryCoordinator(redis=fake_redis, llm_provider=None)
+    assert await c.upsert_fact("10001", {"content": "主人养了一只橘猫", "importance": 0.6}) is True
+    entries = await worldbook_store.list_entries(fake_redis, source="memory")
+    assert len(entries) == 1 and "橘猫" in entries[0].content      # 新建 → 建条目
+
+    # 相同内容再写 → 去重合并(计入 skipped_dup)→ 刷新同一条目,不重复建
+    r = await c.upsert_facts_batch("10001", [{"content": "主人养了一只橘猫", "reason": "聊天提到"}])
+    assert r["written"] == 0 and r["skipped_dup"] == 1
+    entries = await worldbook_store.list_entries(fake_redis, source="memory")
+    assert len(entries) == 1 and "橘猫" in entries[0].content
+
+    mid = (await mem_store.get_all_long_term(fake_redis, "10001"))[0].id
+    assert await c.manual_forget("10001", mid) is True
+    ent = await worldbook_store.find_by_ref(fake_redis, "memory", f"10001:{mid}")
+    assert ent is not None and ent.enabled is False                # 遗忘 → 条目停用而非删除
+
+
+async def test_manual_create_and_edit_refresh_entry(monkeypatch, fake_redis):
+    """面板手动新增 → 建条目(原行为);手动编辑 → 条目内容刷新(2026-11-26 新增:
+    原版编辑后不发事件,条目陈旧到下次去重合并才更新——记忆改了,注入给模型的还是旧内容)"""
+    import httpx
+    from fastapi import FastAPI
+    import storage.redis_client as redis_client
+    from api.rest_memory import router as memory_router
+    from core.config import settings
+
+    monkeypatch.setattr(redis_client, "_redis", fake_redis)
+    monkeypatch.setattr(settings, "access_token", "t-token")
+    app = FastAPI()
+    app.include_router(memory_router)
+    headers = {"X-Access-Token": "t-token"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://t") as ac:
+        r = await ac.post("/api/v1/memory/wb_u1", headers=headers,
+                          json={"content": "主人喜欢在深夜写代码", "tags": ["熬夜"]})
+        assert r.status_code == 200, r.text
+        mid = r.json()["id"]
+        ent = await worldbook_store.find_by_ref(fake_redis, "memory", f"wb_u1:{mid}")
+        assert ent is not None and "深夜写代码" in ent.content   # 新增 → 建条目
+
+        r = await ac.patch("/api/v1/memory/wb_u1/%s" % mid, headers=headers,
+                           json={"content": "主人最近改成早上写代码了"})
+        assert r.status_code == 200, r.text
+        ent2 = await worldbook_store.find_by_ref(fake_redis, "memory", f"wb_u1:{mid}")
+        assert ent2.content == "主人最近改成早上写代码了"        # 编辑 → 条目刷新
+        assert len(await worldbook_store.list_entries(fake_redis)) == 1   # 幂等:不重复建条目

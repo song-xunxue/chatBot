@@ -47,8 +47,23 @@ lifespan 启动:QQ httpx 客户端 + Redis 预热 + 人设/mood 种子 + 插件�
      tick_object_ids),仅保留可转 QQ 号的数字 oid,非数字跳过并 debug 日志
   3. 挂载表情包库管理/渲染 REST 路由(sticker_router,/api/v1/sticker/list|upload|
      {name}/describe|render,sticker_plus 插件配套)
+
+2026-10-26
+变更说明：
+  1. 挂载做梦与日记 REST 路由(diary_router,/api/v1/diary/list|{date}|run,
+     dream 插件配套:日记查看 + 手动补跑一次做梦)
+  2. 挂载世界书 REST 路由(worldbook_router,/api/v1/worldbook/entries CRUD|stats|rebuild,
+     docs/09 世界书式记忆配套,面板 Worldbook.vue 消费)
+
+2026-11-26
+变更说明：
+  1. 双栈同步+模块化(本文件两栈逐字一致):可选功能路由改为「模块在本栈存在才挂」
+     (_OPTIONAL_ROUTES:media/channel 两栈都有,diary/worldbook 仅 V3.0-local 栈有)——
+     栈专属功能靠文件在不在区分,共用核心不再写按栈分支的 import/include
 """
 import asyncio
+import importlib
+import importlib.util
 import logging
 import uuid
 from contextlib import asynccontextmanager
@@ -70,8 +85,16 @@ from api.rest_multimodal import router as multimodal_router
 from api.rest_tts import router as tts_router
 from api.rest_training import router as training_router
 from api.rest_sticker import router as sticker_router
-from api.rest_media import router as media_router
-from api.rest_channel import router as channel_router   # 大肥鱼↔DSH 通道(2026-11-25)
+
+# 可选功能路由(2026-11-26):「模块在本栈存在才挂」——栈专属功能靠文件在不在区分,共用核心
+# (本文件)不写按栈分支。两栈都有:rest_media(生图/发表情包/唱歌)、rest_channel(大肥鱼↔DSH
+# 通道);仅 V3.0-local 栈有:rest_diary(做梦与日记)、rest_worldbook(世界书)
+_OPTIONAL_ROUTES: tuple[tuple[str, str], ...] = (
+    ("api.rest_media", "媒体动作:生图/发表情包/唱歌(能力工具化第二批,2026-11-24)"),
+    ("api.rest_channel", "大肥鱼↔DSH 通道:会话登记/入站回合/记忆/派发/任务台账(2026-11-25)"),
+    ("api.rest_diary", "dream 插件配套:做梦与日记查看/手动补跑(2026-10-26)"),
+    ("api.rest_worldbook", "世界书条目 CRUD/统计/重建(docs/09,2026-10-26)"),
+)
 
 # 配置应用 logging(修盲区:原未配置致业务 INFO 被默认 lastResort 丢弃,仅 WARNING+ 出)
 # 必须在 create_app 前调用;dictConfig 整合 uvicorn 走同一 handler/格式(详见 core/logging_config.py)
@@ -292,8 +315,14 @@ def create_app() -> FastAPI:
     app.include_router(tts_router)
     app.include_router(training_router)   # 训练前置工具(盲测基准/数据导出,2026-09-12)
     app.include_router(sticker_router)   # sticker_plus 配套:表情包库管理/文字表情渲染(2026-10-25)
-    app.include_router(media_router)     # 媒体动作:生图/发表情包/唱歌(能力工具化第二批,2026-11-24)
-    app.include_router(channel_router)   # 大肥鱼↔DSH 通道:会话登记/入站回合/记忆/派发/任务台账(2026-11-25)
+    # 可选功能路由:模块在本栈存在才挂(清单与说明见 _OPTIONAL_ROUTES;不存在的记 info 便于排障)
+    for _module, _desc in _OPTIONAL_ROUTES:
+        # find_spec:只探测模块文件是否存在,不执行模块代码
+        if importlib.util.find_spec(_module) is None:
+            logger.info("可选功能路由 %s 本栈未安装,跳过挂载(%s)", _module, _desc)
+            continue
+        # import_module:导入路由模块;其 router 为 APIRouter,挂到 /api/v1 前缀下
+        app.include_router(importlib.import_module(_module).router)   # {_desc}
     # M7e 静态托管前端构建产物 + SPA history mode 兜底(修子路由刷新 404);dist 不存在则跳过(dev 走 vite proxy)
     from fastapi.responses import FileResponse
     from fastapi import HTTPException

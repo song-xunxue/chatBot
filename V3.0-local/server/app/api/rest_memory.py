@@ -16,13 +16,19 @@
 2026-06-28
 变更说明:
   1. M4 新建 rest_memory:查看/统计/手动遗忘/恢复/锁定/批量遗忘
+
+2026-11-26
+变更说明:
+  1. 双栈同步+模块化:手动新增后的同步由内联世界书调用改为记忆事件 fact_upserted
+     (memory/hooks,有世界书的栈订阅);手动编辑条目后同样发事件——原版编辑后不刷新,
+     有世界书的栈条目一直陈旧到下次去重合并才更新(记忆改了,注入给模型的还是旧内容)
 """
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from core.config import settings
 from storage.redis_client import get_redis
 from api._auth import verify_token
-from memory import store
+from memory import store, hooks
 
 router = APIRouter(prefix="/api/v1", tags=["memory"])
 
@@ -152,6 +158,9 @@ async def edit_memory(object_id: str, mid: str, body: dict = Body(default={})):
     if not ok:
         raise HTTPException(status_code=404, detail="memory not found")
     updated = await store.get_long_term(redis, object_id, mid)
+    # 2026-11-26 记忆事件:手动编辑也是记忆内容变化(有世界书的栈借此刷新条目;监听异常由 emit 吞并)
+    if updated is not None:
+        await hooks.emit("fact_upserted", redis, object_id, updated)
     return updated.to_dict() if updated else {"updated": True}
 
 
@@ -198,11 +207,8 @@ async def create_memory(object_id: str, body: dict = Body(default={})):
     )
     await store.upsert_long_term(redis, object_id, item)
     # 2026-10-26 世界书同步:手动新增长期记忆也 upsert 对应条目(docs/09 §3;软失败)
-    try:
-        from memory import worldbook_store
-        await worldbook_store.sync_from_memory(redis, object_id, item)
-    except Exception:
-        pass
+    # (2026-11-26 改经记忆事件:有世界书的栈订阅 fact_upserted,监听异常由 emit 吞并)
+    await hooks.emit("fact_upserted", redis, object_id, item)
     return item.to_dict()
 
 

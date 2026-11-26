@@ -111,3 +111,28 @@ async def test_tool_loop_path_injects_memory_block(fake_redis, make_provider, mo
     # 输出契约仍置于 system 末尾(与流式路径一致,压制记忆/心情里的风格诱导)
     from persona.renderer import OUTPUT_CONTRACT
     assert system_msgs[0]["content"].endswith(OUTPUT_CONTRACT)
+
+
+async def test_tool_loop_omits_empty_system_message():
+    """2026-11-26:system_prompt 为空时不发空 system 消息(与 stage_build_messages 同口径;
+    部分 provider 拒收空 content)。非空时照常排在最前"""
+    from pipeline.tool_loop import run_tool_loop
+    from tools.base import ToolContext
+
+    seen = []
+
+    class _P:
+        async def chat_with_tools(self, msgs, model="", tools=None):
+            seen.append(msgs)
+            return LLMResponse(text="嗯嗯")
+
+    registry = ToolRegistry()
+    registry.register(_NoteTool())
+    ctx = MessageContext(object_id="u1", user_text="嗨")
+    tctx = ToolContext(None, object_id="u1")
+
+    assert await run_tool_loop(_P(), "", "嗨", ctx.history, registry, tctx) == "嗯嗯"
+    assert [m["role"] for m in seen[0]] == ["user"]            # 无 system 消息
+    await run_tool_loop(_P(), "人设A", "嗨", ctx.history, registry, tctx)
+    assert seen[1][0] == {"role": "system", "content": "人设A"}
+    assert [m["role"] for m in seen[1]] == ["system", "user"]

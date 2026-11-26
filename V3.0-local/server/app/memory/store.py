@@ -23,6 +23,11 @@ V2.0 适配(M2):Working 层委托 V2.0 chat_store(block 三层)。
   1. 世界书同步(docs/09 §3):mark_forgotten 尾部挂钩 sync_forget(所有遗忘/恢复路径
      ——手动遗忘/批量遗忘/forget_tick 软遗忘/上限淘汰/restore——全收口在此),遗忘置条目
      enabled=false 不物理删
+
+2026-11-26
+变更说明：
+  1. 双栈同步+模块化:遗忘/恢复的世界书同步由内联调用改为记忆事件 fact_forgotten
+     (memory/hooks,有世界书的栈订阅;Vdafeiyu 栈无监听 = 空操作),行为不变
 """
 import json
 import time
@@ -30,6 +35,7 @@ from typing import Iterable
 
 from redis.asyncio import Redis
 
+from memory import hooks
 from memory.models import MemoryItem, EpisodicEntry, CoreFact
 from storage import chat_store
 
@@ -137,7 +143,7 @@ async def _prune_core_by_mids(redis: Redis, oid: str, mids: set) -> None:
 
 async def mark_forgotten(redis: Redis, oid: str, mids: Iterable[str],
                          forgotten: bool = True) -> None:
-    mids = list(mids)   # 物化(下方世界书同步要二次使用,防生成器二遍为空)
+    mids = list(mids)   # 物化(下方世界书事件与 core 联动清理要二次使用,防生成器二遍为空)
     for mid in mids:
         m = await get_long_term(redis, oid, mid)
         if m:
@@ -145,9 +151,9 @@ async def mark_forgotten(redis: Redis, oid: str, mids: Iterable[str],
             await upsert_long_term(redis, oid, m)
     # 2026-10-26 世界书同步:遗忘/恢复 → 对应条目 enabled 同步(遗忘置 false 不物理删,
     # docs/09 §3)。restore_long_term 走本函数(forgotten=False),恢复自动回 enabled=true。
-    # 软失败(sync_forget 内部吞异常),绝不炸记忆遗忘主链路
-    from memory.worldbook_store import sync_forget
-    await sync_forget(redis, oid, mids, forgotten)
+    # 2026-11-26 改经记忆事件总线(有世界书的栈订阅 fact_forgotten);emit 吞监听异常,
+    # 绝不炸记忆遗忘主链路
+    await hooks.emit("fact_forgotten", redis, oid, {"mids": mids, "forgotten": forgotten})
 
     # 2026-11-08 P0-3(core 治理):遗忘联动清理 core 层——底层 long 被遗忘后,
     # 其 source_mid 指向的 core 条目同步移除(修"记忆鬼影":被遗忘的事实仍以核心记忆

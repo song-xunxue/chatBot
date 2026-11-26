@@ -1,11 +1,16 @@
 """
 Bot 能力 MCP server v2(反向暴露,2026-11-08 第一批 / 2026-11-24 第二批扩容):
 把bot面板的能力以 MCP 工具暴露给本机任意 MCP 客户端(如 Claude Code 的 .mcp.json)。
-薄壳设计:全部工具经 HTTP 转发本机面板 REST(本栈 8081),不直连 redis/WS——
+薄壳设计:全部工具经 HTTP 转发本机面板 REST,不直连 redis/WS——
 server 进程才持有 NapCat 反向 WS 出站通道,本进程只做 REST 转发。
 
+分栈(两栈 scripts/ 下各一份,内容逐字一致,按脚本所在位置自动判栈,见 stack_env.py):
+  Vdafeiyu/scripts/ 下   → 大肥鱼栈(面板 8081,server 名 chatbot-dafeiyu)
+  V3.0-local/scripts/ 下 → V3.0-local 栈(面板 8091,server 名 chatbot-local)
+  环境变量 PANEL_BASE / PANEL_TOKEN 可覆盖默认面板地址与令牌。
+
 v2 修复(2026-11-24 方案二):
-  - 旧版与 V3.0-local 侧副本字节相同,默认 PANEL_BASE=8091 会跨栈打到 8091 面板——本副本默认 8081
+  - 默认 PANEL_BASE 分栈(旧版两份副本字节相同,默认 8091 会跨栈打到 8091 面板)
   - server 名分栈(chatbot-dafeiyu / chatbot-local),同名接入两个栈不再冲突
 v2 新增工具(2026-11-24 能力工具化第二批配套,转发 rest_media/rest_memory/rest_sticker):
   send_voice_message(oid, text)       以语音条发送(经 takeover send use_tts=true)
@@ -17,25 +22,34 @@ v2 新增工具(2026-11-24 能力工具化第二批配套,转发 rest_media/rest
   sing_song(oid, lyrics, style)       歌声合成并发送(sang=false=降级念白,如实转告)
 
 接入(Claude Code .mcp.json;仓库根 .mcp.json 已配置,不入库):
-  {"chatbot-dafeiyu": {"command": "C:/Users/26904/anaconda3/envs/mychat/python.exe",
-                       "args": ["D:/code/Git_Local/ChatBot/Vdafeiyu/scripts/bot_mcp_server.py"]}}
+  {"chatbot-<后缀>": {"command": "C:/Users/26904/anaconda3/envs/mychat/python.exe",
+                      "args": ["D:/code/Git_Local/ChatBot/<栈目录>/scripts/bot_mcp_server.py"]}}
+令牌默认读所在栈 .env 的 ACCESS_TOKEN;没配时须显式给环境变量 PANEL_TOKEN。
 
 日期: 2026-11-08
 
 2026-11-24
 变更说明：
-  1. 方案二:默认 PANEL_BASE 分栈(本副本=8081)+server 名分栈;新增 7 工具
+  1. 方案二:默认 PANEL_BASE 分栈+server 名分栈;新增 7 工具
      (语音条/表情包/库清单/长期记忆/NapCat 状态/生图/唱歌),全部 REST 转发零新链路
+
+2026-11-26
+变更说明：
+  1. 双栈同步:两份副本改为逐字一致——按脚本所在位置自动判栈(面板端口/server 名,见
+     stack_env.py),V3.0-local 栈侧副本由仓库根 scripts/ 移入 V3.0-local/scripts/;
+     默认令牌不再写死字面量,改为读所在栈 .env 的 ACCESS_TOKEN
 """
 import os
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-PANEL = os.environ.get("PANEL_BASE", "http://127.0.0.1:8081")   # 本栈 8081(大肥鱼)
-TOKEN = os.environ.get("PANEL_TOKEN", "114507xX")   # 本机使用;换 token 同步环境变量
+from stack_env import read_env, resolve_stack
 
-mcp = FastMCP("chatbot-dafeiyu")
+_STACK = resolve_stack()   # 按本文件所在栈目录判栈(面板端口/后缀/.env 路径)
+PANEL = os.environ.get("PANEL_BASE", f"http://127.0.0.1:{_STACK['panel_port']}")   # 默认本栈面板,环境变量可覆盖
+TOKEN = os.environ.get("PANEL_TOKEN") or read_env(_STACK["env_file"], "ACCESS_TOKEN")
+mcp = FastMCP(f"chatbot-{_STACK['suffix']}")   # server 名分栈:两个栈同时接入不冲突
 
 
 def _headers() -> dict:

@@ -12,10 +12,19 @@ bigram 打分)、SendStickerTool、出站 token 翻译层,零运行时依赖(不
           下載后校验 SHA-1 前 12 位(与插件 sync.js 同口径),防半截文件入库
 幂等:文件已存在且 SHA-1 校验通过则跳过下载;注册用 hset 覆盖(描述更新无损)。
 
-用法(栈目录下,redis 须已启动):
-  python scripts/nekowhale_sync.py [--dry-run] [--limit N] [--redis-port 6380]
+用法(栈目录下,redis 须已启动;两栈 scripts/ 下各一份,内容逐字一致,自动判栈):
+  python scripts/nekowhale_sync.py [--dry-run] [--limit N] [--redis-port N]
+  (默认 redis 端口按脚本所在栈取:V3.0-local 栈 6390 / 大肥鱼栈 6380)
 
 日期: 2026-11-24
+
+2026-11-24
+变更说明:
+  1. 新建:nekowhale 知识库 → 本栈表情包库一次性镜像(下载 GIF + 描述注册,幂等)
+
+2026-11-26
+变更说明:
+  1. 双栈同步:两份副本改为逐字一致——默认 redis 端口按脚本所在栈取(见 stack_env.py)
 """
 import argparse
 import hashlib
@@ -25,6 +34,10 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from stack_env import resolve_stack
+
+_STACK = resolve_stack()   # 按本文件所在栈目录判栈(默认 redis 端口)
 
 STICKER_LIB_KEY = "mychat:sticker:lib"
 _DEFAULT_SITE = "https://kiriyuki.com"
@@ -77,7 +90,8 @@ def download(site: str, gif_base: str, item: dict, dest: Path) -> tuple[str, int
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="nekowhale 表情库同步进本栈")
-    ap.add_argument("--redis-port", type=int, default=6380, help="本栈 redis 端口(本栈 6380/V3.0-local 栈 6390)")
+    ap.add_argument("--redis-port", type=int, default=_STACK["redis_port"],
+                    help="本栈 redis 端口(缺省按脚本所在栈:V3.0-local 栈 6390 / 大肥鱼栈 6380)")
     ap.add_argument("--dry-run", action="store_true", help="只统计不下载不注册")
     ap.add_argument("--limit", type=int, default=0, help="最多处理 N 张(0=全部)")
     args = ap.parse_args()

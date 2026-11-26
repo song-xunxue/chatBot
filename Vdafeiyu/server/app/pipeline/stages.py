@@ -28,6 +28,26 @@ M2 实现:load_history / persona_inject / memory_retrieve / mood_inject / build_
 变更说明：
   1. stage_score/run_post_reply_chain 加 force_positive 参数穿透(手动回复链路:样本恒正
      source='manual',见 score.service.score_reply;LLM 四元组照算)
+
+2026-10-26
+变更说明：
+  1. 世界书注入(docs/09):stage_memory_retrieve 加 MEMORY_MODE=worldbook 分支
+     (worldbook_runtime.inject,填 ctx.worldbook_sections,legacy memory_block 停用);
+     stage_build_messages 按 position 锚点拼装 sections(legacy 时 sections 空字典,
+     拼装结果与原逻辑逐字一致,回归测试锁定)
+
+2026-11-25
+变更说明：
+  1. 修(重大)stage_tool_loop:system 消息改用 stage_build_messages 组装——原版只传
+     ctx.system_prompt,漏 memory_block 与 worldbook sections;线上恒走 tool-loop,
+     记忆与 MEMORY_MODE=worldbook 实际从未进 prompt
+
+2026-11-26
+变更说明：
+  1. 双栈同步+模块化(本文件两栈逐字一致):stage_memory_retrieve 的非 legacy 分支改为
+     注入策略缝——hooks.get_memory_injector 按模式名取策略,策略由各栈扩展登记模块注册
+     (V3.0-local 的世界书注入在 memory/stack_extensions.py;未登记则告警回落 legacy);
+     stage_build_messages 的锚点拼装是通用逻辑,两栈都带(sections 为空时输出逐字不变)
 """
 from typing import AsyncIterator
 import asyncio
@@ -78,9 +98,21 @@ async def stage_persona_inject(ctx: MessageContext, redis) -> None:
 async def stage_memory_retrieve(ctx: MessageContext, redis) -> None:
     """阶段②.5:记忆检索(插入 persona_inject 与 mood_inject 之间)
     从四级记忆召回相关条目并组装 memory_block,拼入 system_prompt 尾部。
-    memory_enabled=False 时跳过(降级无记忆)。"""
+    memory_enabled=False 时跳过(降级无记忆)。
+    MEMORY_MODE 非 legacy(如 worldbook,2026-10-26 docs/09):改走对应的注入策略——策略由
+    栈专属扩展登记(memory/hooks,按模式名取):世界书=按 keys/regex 命中收集+预算裁剪+
+    position 锚点(ctx.worldbook_sections),legacy memory_block 停用,失败软降级空注入;
+    本栈没登记该策略则告警并回落 legacy(配置了却静默丢记忆比回落更糟)"""
     if not settings.memory_enabled:
         return
+    if settings.memory_mode != "legacy":
+        from memory import hooks
+        # get_memory_injector:按 MEMORY_MODE 模式名取注入策略 async fn(ctx, redis);未登记返回 None
+        injector = hooks.get_memory_injector(settings.memory_mode)
+        if injector is not None:
+            await injector(ctx, redis)
+            return
+        logger.warning("MEMORY_MODE=%s 但本栈未登记对应注入策略,回落 legacy", settings.memory_mode)
     from memory.coordinator import get_memory_coordinator
     coord = await get_memory_coordinator()
     result = await coord.retrieve(ctx.object_id, ctx.user_text,
@@ -109,13 +141,20 @@ async def stage_build_messages(ctx: MessageContext) -> list[Message]:
     """阶段③:拼装发送给 LLM 的消息列表(system[+memory_block] + 输出契约 + 历史 + 本次用户消息)。
     memory_block 拼到 system_prompt 尾部(规避部分 provider 双 system 兼容问题);
     输出契约(2026-07-06 B-2)拼在最末,成为 system 最后一句,压制 mood prompt_hint / 记忆召回
-    中诱导舞台指示的内容(render_system_prompt 已加一次,此处再加固确保位置最后、权重最高)。"""
+    中诱导舞台指示的内容(render_system_prompt 已加一次,此处再加固确保位置最后、权重最高)。
+    世界书锚点(2026-10-26,MEMORY_MODE=worldbook):ctx.worldbook_sections 非空时按
+    before_persona→after_persona→before_memories→[memory_block]→after_memories→tail
+    插入;legacy 时 sections 恒空 dict,拼装结果与原逻辑逐字一致(docs/09 验收#1)。"""
     from persona.renderer import OUTPUT_CONTRACT
     messages: list[Message] = []
     if ctx.system_prompt:
-        content = ctx.system_prompt
-        if ctx.memory_block:
-            content = f"{ctx.system_prompt}\n\n{ctx.memory_block}"
+        sec = ctx.worldbook_sections or {}
+        # 依次拼:persona 前→persona→persona 后→记忆前→legacy 记忆块→记忆后→尾部
+        # (legacy:sec 全空,结果 = system_prompt + memory_block + OUTPUT_CONTRACT,与原逻辑逐字一致)
+        parts = [sec.get("before_persona"), ctx.system_prompt, sec.get("after_persona"),
+                 sec.get("before_memories"), ctx.memory_block, sec.get("after_memories"),
+                 sec.get("tail")]
+        content = "\n\n".join(p for p in parts if p)
         content = content + OUTPUT_CONTRACT   # B-2 输出契约置末,压制 mood/记忆风格诱导
         messages.append(Message(role="system", content=content))
     messages.extend(ctx.history)
@@ -190,9 +229,9 @@ async def stage_tool_loop(ctx: MessageContext, redis: Redis) -> str | None:
     tctx = ToolContext(redis, object_id=ctx.object_id)
     try:
         # 2026-11-25 修(重大):system 消息改用 stage_build_messages 组装(与流式路径同口径)——
-        # 原版只传 ctx.system_prompt,漏掉 memory_block:记忆被检索、计访问、参与评分回流,却从未
-        # 进 prompt。流式路径(唯一拼 memory_block 的地方)只在「无注册工具」时才走,而自研工具恒注册,
-        # 线上实际恒走 tool-loop → 长期/核心/情景记忆对回复零影响。输出契约同时恢复置末
+        # 原版只传 ctx.system_prompt,漏掉 memory_block 与 worldbook sections:记忆被检索、计访问、
+        # 参与评分回流,却从未进 prompt。流式路径(唯一拼它们的地方)只在「无注册工具」时才走,而自研
+        # 工具恒注册,线上实际恒走 tool-loop → 长期/核心/情景记忆与 MEMORY_MODE=worldbook 对回复零影响
         composed = await stage_build_messages(ctx)
         system_prompt = composed[0].content if composed and composed[0].role == "system" else ""
         return await run_tool_loop(provider, system_prompt, ctx.user_text,

@@ -214,3 +214,48 @@ def test_register_builtin_tools_media_gating(monkeypatch):
     reg2 = ToolRegistry()
     register_builtin_tools(reg2)
     assert reg2.get("sing_song") is not None
+
+
+# ================ 媒体 REST 端点门控(2026-11-26) ================
+
+async def test_media_rest_gated_by_flags(fake_redis, fake_adapter, monkeypatch):
+    """REST 端点与工具注册同口径门控:开关关着 → 404,不出站、不占每日额度
+    (原版端点不看开关,sing_enable 默认关时 /media/sing 仍可调用)"""
+    import pytest
+    from fastapi import HTTPException
+    import storage.redis_client as redis_client
+    from api import rest_media
+
+    monkeypatch.setattr(redis_client, "_redis", fake_redis)
+    monkeypatch.setattr(settings, "image_gen_enable", False)
+    monkeypatch.setattr(settings, "sing_enable", False)
+    with pytest.raises(HTTPException) as e:
+        await rest_media.media_image("10001", {"prompt": "一只猫"})
+    assert e.value.status_code == 404
+    with pytest.raises(HTTPException) as e:
+        await rest_media.media_sing("10001", {"lyrics": "啦啦啦"})
+    assert e.value.status_code == 404
+    day = datetime.date.today().strftime("%Y%m%d")
+    assert not await fake_redis.exists(f"mychat:{rest_media._NS['image']}:cnt:{day}")
+    assert not await fake_redis.exists(f"mychat:{rest_media._NS['sing']}:cnt:{day}")
+    assert fake_adapter.sent == []
+
+
+async def test_media_rest_open_when_enabled(fake_redis, fake_adapter, monkeypatch):
+    """开关打开:端点正常工作(出站 + 计入每日额度)"""
+    import storage.redis_client as redis_client
+    from api import rest_media
+
+    monkeypatch.setattr(redis_client, "_redis", fake_redis)
+    monkeypatch.setattr(settings, "image_gen_enable", True)
+    monkeypatch.setattr(settings, "image_gen_daily_limit", 5)
+
+    class _FakeGen:
+        async def generate(self, prompt):
+            return b"PNGDATA"
+
+    import modality.image_gen as ig
+    monkeypatch.setattr(ig, "get_image_gen", lambda: _FakeGen())
+    r = await rest_media.media_image("10001", {"prompt": "一只猫"})
+    assert r["delivered"] is True and r["bytes"] == 7
+    assert fake_adapter.sent[0][0] == "image"

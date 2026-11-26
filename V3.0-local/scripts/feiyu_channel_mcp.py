@@ -15,44 +15,49 @@ server 进程里(channel/service.py),本进程只做转发。stdio 传输,一个
   dispatch_task(session_id, text, allow_write, wait)   让大肥鱼给某只小肥鱼递话/派活(默认只读)
   task_status(task_id)
 
-接入示例(Claude Code .mcp.json / DSH 插件自带 stdio 客户端;本副本=V3.0-local 栈):
-  {"feiyu-channel-local": {"command": "C:/Users/26904/anaconda3/envs/mychat/python.exe",
-                             "args": ["D:/code/Git_Local/ChatBot/scripts/feiyu_channel_mcp.py"],
-                             "env": {"PANEL_TOKEN": "<面板 ACCESS_TOKEN>"}}}
+分栈(两栈 scripts/ 下各一份,内容逐字一致,按脚本所在位置自动判栈,见 stack_env.py):
+  Vdafeiyu/scripts/ 下   → 大肥鱼栈(面板 8081,server 名 feiyu-channel-dafeiyu)
+  V3.0-local/scripts/ 下 → V3.0-local 栈(面板 8091,server 名 feiyu-channel-local)
+  环境变量 PANEL_BASE / PANEL_TOKEN 可覆盖默认面板地址与令牌。
+
+接入示例(Claude Code .mcp.json / DSH 插件自带 stdio 客户端):
+  {"feiyu-channel-<后缀>": {"command": "C:/Users/26904/anaconda3/envs/mychat/python.exe",
+                            "args": ["D:/code/Git_Local/ChatBot/<栈目录>/scripts/feiyu_channel_mcp.py"],
+                            "env": {"PANEL_TOKEN": "<面板 ACCESS_TOKEN>"}}}
 注:DSH 自带 MCP 客户端会清洗子进程环境里名字含 KEY/TOKEN/SECRET/PASSWORD 的变量,
-    PANEL_TOKEN 必须在 env 里显式给;脚本默认值退回本栈 .env 的 ACCESS_TOKEN。
+    PANEL_TOKEN 需在 env 里显式给;脚本默认值退回本栈 .env 的 ACCESS_TOKEN。
 
 日期: 2026-11-25
 
 2026-11-25
 变更说明：
   1. 新建:通道 MCP server(小肥鱼一侧 5 工具 + 调度一侧 4 工具,REST 转发零新链路)
+
+2026-11-26
+变更说明：
+  1. 双栈同步:两份副本改为逐字一致——按脚本所在位置自动判栈(面板端口/server 名/.env
+     路径,见 stack_env.py),V3.0-local 栈侧副本由仓库根 scripts/ 移入 V3.0-local/scripts/
 """
 import json
 import os
-from pathlib import Path
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-PANEL = os.environ.get("PANEL_BASE", "http://127.0.0.1:8091").rstrip("/")   # 本栈 8091(V3.0-local)
-_ENV_FILE = Path(__file__).resolve().parent.parent / "V3.0-local" / ".env"  # 本栈 .env(token 默认值来源)
+from stack_env import read_env, resolve_stack
+
+_STACK = resolve_stack()   # 按本文件所在栈目录判栈(面板端口/后缀/.env 路径)
+PANEL = os.environ.get("PANEL_BASE", f"http://127.0.0.1:{_STACK['panel_port']}").rstrip("/")   # 默认本栈面板
+_ENV_FILE = _STACK["env_file"]                 # 本栈 .env(token 默认值来源)
 
 
 def _default_token() -> str:
     """未显式给 PANEL_TOKEN 时读本栈 .env 的 ACCESS_TOKEN(密钥只留在不入库的本地文件)"""
-    try:
-        for line in _ENV_FILE.read_text(encoding="utf-8").splitlines():
-            key, _, val = line.partition("=")
-            if key.strip() == "ACCESS_TOKEN":
-                return val.strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return "change-me-please"
+    return read_env(_ENV_FILE, "ACCESS_TOKEN", "change-me-please")
 
 
 TOKEN = os.environ.get("PANEL_TOKEN") or _default_token()
-mcp = FastMCP("feiyu-channel-local")
+mcp = FastMCP(f"feiyu-channel-{_STACK['suffix']}")   # server 名分栈:两个栈同时接入不冲突
 
 
 def _call(method: str, path: str, *, params=None, json_body=None, timeout: float = 30) -> str:

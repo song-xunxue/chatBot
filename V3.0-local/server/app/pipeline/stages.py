@@ -35,6 +35,19 @@ M2 实现:load_history / persona_inject / memory_retrieve / mood_inject / build_
      (worldbook_runtime.inject,填 ctx.worldbook_sections,legacy memory_block 停用);
      stage_build_messages 按 position 锚点拼装 sections(legacy 时 sections 空字典,
      拼装结果与原逻辑逐字一致,回归测试锁定)
+
+2026-11-25
+变更说明：
+  1. 修(重大)stage_tool_loop:system 消息改用 stage_build_messages 组装——原版只传
+     ctx.system_prompt,漏 memory_block 与 worldbook sections;线上恒走 tool-loop,
+     记忆与 MEMORY_MODE=worldbook 实际从未进 prompt
+
+2026-11-26
+变更说明：
+  1. 双栈同步+模块化(本文件两栈逐字一致):stage_memory_retrieve 的非 legacy 分支改为
+     注入策略缝——hooks.get_memory_injector 按模式名取策略,策略由各栈扩展登记模块注册
+     (V3.0-local 的世界书注入在 memory/stack_extensions.py;未登记则告警回落 legacy);
+     stage_build_messages 的锚点拼装是通用逻辑,两栈都带(sections 为空时输出逐字不变)
 """
 from typing import AsyncIterator
 import asyncio
@@ -86,14 +99,20 @@ async def stage_memory_retrieve(ctx: MessageContext, redis) -> None:
     """阶段②.5:记忆检索(插入 persona_inject 与 mood_inject 之间)
     从四级记忆召回相关条目并组装 memory_block,拼入 system_prompt 尾部。
     memory_enabled=False 时跳过(降级无记忆)。
-    MEMORY_MODE=worldbook(2026-10-26,docs/09):改走世界书注入——按 keys/regex 命中收集+
-    预算裁剪+position 锚点(ctx.worldbook_sections),legacy memory_block 停用;失败软降级空注入"""
+    MEMORY_MODE 非 legacy(如 worldbook,2026-10-26 docs/09):改走对应的注入策略——策略由
+    栈专属扩展登记(memory/hooks,按模式名取):世界书=按 keys/regex 命中收集+预算裁剪+
+    position 锚点(ctx.worldbook_sections),legacy memory_block 停用,失败软降级空注入;
+    本栈没登记该策略则告警并回落 legacy(配置了却静默丢记忆比回落更糟)"""
     if not settings.memory_enabled:
         return
-    if settings.memory_mode == "worldbook":
-        from memory import worldbook_runtime
-        await worldbook_runtime.inject(ctx, redis)
-        return
+    if settings.memory_mode != "legacy":
+        from memory import hooks
+        # get_memory_injector:按 MEMORY_MODE 模式名取注入策略 async fn(ctx, redis);未登记返回 None
+        injector = hooks.get_memory_injector(settings.memory_mode)
+        if injector is not None:
+            await injector(ctx, redis)
+            return
+        logger.warning("MEMORY_MODE=%s 但本栈未登记对应注入策略,回落 legacy", settings.memory_mode)
     from memory.coordinator import get_memory_coordinator
     coord = await get_memory_coordinator()
     result = await coord.retrieve(ctx.object_id, ctx.user_text,

@@ -17,15 +17,29 @@ per-oid 锁(RMW 一致性)、上限淘汰+物理清理、单例双检锁+初始�
 
 2026-10-26
 变更说明：
-  1. 世界书同步(docs/09 §3):_upsert_fact_dedup 新建/合并分支后 _sync_worldbook(幂等
+  1. 世界书同步(docs/09 §3):_upsert_fact_dedup 新建/合并分支后同步世界书条目(幂等
      upsert source=memory|diary|dream|roleplay 条目);on_turn_complete 的 episodic 摘要
-     落库后 sync_episodic(source=summary)。legacy 模式也同步——切 MEMORY_MODE 时数据已就绪
+     落库后同步 source=summary 条目。legacy 模式也同步——切 MEMORY_MODE 时数据已就绪
+     (2026-11-26 起改经记忆事件总线,见末条)
+
+2026-11-08
+变更说明：
+  1. 批次1止血(P0-1/P0-2/P0-3/P0-4,双栈同步):评分回流移出双重门控每轮必调;
+     episodic span ts 取窗口首尾真实 ts;core 写入 source_mid+上限淘汰;
+     useful_score 初始与 importance 解耦(默认 0.5)
 
 2026-11-12
 变更说明：
-  1. 向量维度防线(为接 Ollama bge-m3 铺路):_embedding_rerank 与 _upsert_fact_dedup
-     对 redis 存量向量做维度校验——维度不符(换 embedding provider 后旧向量)按缺失
-     处理懒补覆盖,防新旧维度 zip 截断出垃圾相似度(重排乱序/去重假阳性误合并记忆)
+  1. 向量维度防线(双栈同步,为换 embedding provider 铺路):_embedding_rerank 与
+     _upsert_fact_dedup 对 redis 存量向量做维度校验——维度不符(换 provider 后旧向量)
+     按缺失处理懒补覆盖,防新旧维度 zip 截断出垃圾相似度(重排乱序/去重假阳性误合并记忆)
+
+2026-11-26
+变更说明：
+  1. 双栈同步+模块化:世界书同步代码移出共用核心——改为记忆事件总线(memory/hooks.emit:
+     fact_upserted/episodic_appended/reflection_appended),由各栈扩展登记模块按需订阅
+     (V3.0-local 栈 memory/stack_extensions.py 订阅 → 世界书同步;Vdafeiyu 栈无该文件 = 无监听);
+     删 _sync_worldbook。行为不变:无监听 = 空操作,监听异常照旧吞并告警
 """
 import asyncio
 import logging
@@ -35,7 +49,7 @@ import uuid
 
 from redis.asyncio import Redis
 
-from memory import store, encoder
+from memory import store, encoder, hooks
 from memory.models import RecallResult, ForgetConfig, EpisodicEntry, MemoryItem, Category
 from memory.retriever import KeywordRetriever, BM25Retriever, sample_weighted, _tokenize
 from memory.forgetting import should_forget, retain_score
@@ -342,11 +356,8 @@ class MemoryCoordinator:
                     )
                     await store.append_episodic(self.redis, oid, _epi)
                     # 2026-10-26 世界书同步:情景摘要 → source=summary 条目(docs/09 §3)
-                    try:
-                        from memory import worldbook_store
-                        await worldbook_store.sync_episodic(self.redis, oid, _epi)
-                    except Exception as e:
-                        logger.warning("worldbook sync_episodic 失败(不阻塞): %s", e)
+                    # (2026-11-26 起经记忆事件总线:有世界书的栈订阅本事件,监听失败由 emit 吞并告警)
+                    await hooks.emit("episodic_appended", self.redis, oid, _epi)
                 epi_count = await store.count_episodic(self.redis, oid)
                 if (epi_count > 0
                         and epi_count % settings.memory_episodic_reflect_interval == 0):
@@ -355,13 +366,9 @@ class MemoryCoordinator:
                     if reflection:
                         await store.append_reflection(self.redis, oid, reflection)
                         # 2026-11-12 P0-7(反思接线):reflect 原只写 List 零消费方(死层纯烧 LLM),
-                        # 现同步为 worldbook source=summary 条目(tail/0.5,稳定 ref 只留最新,
-                        # 复用 sync 通道零新键)——"跨对话规律"首次真正进注入
-                        try:
-                            from memory import worldbook_store
-                            await worldbook_store.sync_reflection(self.redis, oid, reflection)
-                        except Exception as e:
-                            logger.warning("worldbook sync_reflection 失败(不阻塞): %s", e)
+                        # 现发记忆事件——有世界书的栈同步为 source=summary 条目(tail/0.5,
+                        # 稳定 ref 只留最新,复用 sync 通道零新键)——"跨对话规律"首次真正进注入
+                        await hooks.emit("reflection_appended", self.redis, oid, reflection)
             # 2026-07-07 优化3:长期事实批量提取(每 N 轮一次,替每轮单条,降 LLM 成本)
             extract_n = settings.memory_longterm_extract_threshold
             if (settings.memory_longterm_enable and extract_n > 0
@@ -499,7 +506,7 @@ class MemoryCoordinator:
                     break
         if dup_found:
             # 2026-10-26 世界书同步:去重合并也是记忆内容变化,刷新对应条目(content/weight)
-            await self._sync_worldbook(oid, m)
+            await hooks.emit("fact_upserted", self.redis, oid, m)
             return False
         new = MemoryItem(
             id=f"mem_{uuid.uuid4().hex[:12]}",
@@ -519,19 +526,8 @@ class MemoryCoordinator:
         await self._enforce_max_facts(oid, existing)
         # 2026-10-26 世界书同步:记忆写入成功后 upsert 对应条目(幂等 by source_ref,
         # docs/09 §3;legacy 模式也同步——切模式时数据已就绪)
-        await self._sync_worldbook(oid, new)
+        await hooks.emit("fact_upserted", self.redis, oid, new)
         return True
-
-    async def _sync_worldbook(self, oid: str, item) -> None:
-        """长期记忆 → 世界书条目同步(2026-10-26,docs/09 §3 写入时机)。
-        委托 worldbook_store.sync_from_memory(内部软失败,redis 不可用静默跳过)"""
-        if self.redis is None:
-            return
-        try:
-            from memory import worldbook_store
-            await worldbook_store.sync_from_memory(self.redis, oid, item)
-        except Exception as e:
-            logger.warning("worldbook 同步失败(不阻塞记忆写入): %s", e)
 
     async def _enforce_max_facts(self, oid: str, items: list) -> None:
         """长期记忆超上限淘汰:按 importance 升序软遗忘最低分条目(locked 豁免)"""

@@ -8,6 +8,11 @@ LLM + tools → function calling 决策 tool_calls → 执行工具 → 结果�
 2026-06-28
 变更说明:
   1. M5 新建 tool-loop 引擎:run_tool_loop(chat_with_tools→tool_calls→执行→回填→再推理)
+
+2026-11-26
+变更说明:
+  1. system_prompt 为空时不发空 system 消息(与 stage_build_messages 同口径:无 system_prompt
+     就没有 system 消息;部分 provider 拒收空 content)
 """
 import logging
 
@@ -26,8 +31,8 @@ async def run_tool_loop(provider, system_prompt: str, user_text: str,
     registry:ToolRegistry(提供 openai_tools + call)。tctx:ToolContext(redis+object_id)。
     无工具调用或达上限时返回最后一段文本。"""
     tools_schema = registry.openai_tools()
-    # 构造 payload messages(system + 历史 + 本次 user)
-    msgs: list[dict] = [{"role": "system", "content": system_prompt}]
+    # 构造 payload messages(system + 历史 + 本次 user);system 为空时不发空 system 消息
+    msgs: list[dict] = [{"role": "system", "content": system_prompt}] if system_prompt else []
     msgs += [{"role": m.role, "content": m.content} for m in history_messages]
     msgs.append({"role": "user", "content": user_text})
     last_text = ""

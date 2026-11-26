@@ -16,6 +16,16 @@
 变更说明：
   1. 记忆优化阶段2:新增 last_score 字段(stage_score 填,memory extract 联动 importance 高分强化/低分弱化)
   2. continuous_send 插件:新增 qq_msg_id(webhook 填)+ reply_sent(插件分段发后置 True,webhook 跳过默认单条下发)
+
+2026-10-26
+变更说明：
+  1. 世界书注入:新增 worldbook_sections 字段({position: 文本},MEMORY_MODE=worldbook 时
+     worldbook_runtime.inject 填充;legacy 恒空 dict,stage_build_messages 行为不变)
+
+2026-11-26
+变更说明：
+  1. 双栈同步:worldbook_sections 字段两栈都带(本文件逐字一致)——由栈专属扩展登记的注入
+     策略填充(memory/hooks);没有该扩展的栈恒空 dict,stage_build_messages 输出逐字不变
 """
 from dataclasses import dataclass, field
 
@@ -42,6 +52,9 @@ class MessageContext:
     memory_block: str = ""                              # 记忆协调器 render 输出,拼进 system_prompt 尾部
     recall_result: object = None                        # RecallResult,记忆检索阶段填充
     memory_meta: dict = field(default_factory=dict)     # hit_mids 等,供 save/编码使用
+    # 世界书注入(2026-10-26,MEMORY_MODE=worldbook 时由 worldbook 注入策略填充——栈专属扩展,
+    # 无该扩展的栈恒空 dict):{position: 文本},stage_build_messages 按锚点插 system prompt
+    worldbook_sections: dict = field(default_factory=dict)
     turn_index: int = 0
     created_ts: int = 0                                 # 消息时间戳(webhook 注入)
     # mood(stage_mood_inject 填充)

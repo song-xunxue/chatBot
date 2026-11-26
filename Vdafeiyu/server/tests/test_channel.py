@@ -8,6 +8,11 @@
 2026-11-25
 变更说明：
   1. 新增:通道全路径单测
+
+2026-11-26
+变更说明：
+  1. 双栈同步(本文件两栈逐字一致):MCP 脚本测试改读本栈 scripts/ 下那一份,新增「默认值跟栈走」
+     断言(面板端口/server 名/.env/redis 端口由脚本位置决定)、PANEL_BASE 覆盖、非栈目录报错
 """
 import importlib.util
 import json
@@ -393,18 +398,37 @@ async def test_rest_endpoints(env, monkeypatch):
     assert e3.value.status_code == 404
 
 
-# ================ 通道 MCP server 脚本 ================
+# ================ 通道 MCP server 脚本(两栈 scripts/ 下各一份,逐字一致,按位置判栈) ================
+
+# 本栈 scripts/:<栈>/server/tests/test_channel.py → 上两级即栈目录。据此推出该栈面板端口,
+# 用来验证「同一份脚本放进哪个栈目录就连哪个栈」
+_SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+_STACK_IS_DAFEIYU = _SCRIPTS_DIR.parent.name.lower() == "vdafeiyu"
+_STACK_PORT = 8081 if _STACK_IS_DAFEIYU else 8091
+
+
+def _load_script(monkeypatch, filename, *, panel_base="http://127.0.0.1:9999", token=""):
+    """从本栈 scripts/ 加载脚本模块(脚本 import 同目录的 stack_env,须先把该目录加进 sys.path)。
+    panel_base=None 表示不设 PANEL_BASE,用来验证脚本的默认值"""
+    path = _SCRIPTS_DIR / filename
+    monkeypatch.syspath_prepend(str(path.parent))
+    monkeypatch.setenv("PANEL_TOKEN", token)
+    if panel_base is None:
+        monkeypatch.delenv("PANEL_BASE", raising=False)
+    else:
+        monkeypatch.setenv("PANEL_BASE", panel_base)
+    spec = importlib.util.spec_from_file_location(Path(filename).stem + "_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
 
 def _load_mcp(monkeypatch, tmp_path):
-    path = Path(__file__).resolve().parents[2] / "scripts" / "feiyu_channel_mcp.py"
-    spec = importlib.util.spec_from_file_location("feiyu_channel_mcp_under_test", path)
-    mod = importlib.util.module_from_spec(spec)
+    mod = _load_script(monkeypatch, "feiyu_channel_mcp.py",
+                       panel_base="http://127.0.0.1:%d" % _STACK_PORT)
     env_file = tmp_path / ".env"
     env_file.write_text("ACCESS_TOKEN=tok-from-env\n", encoding="utf-8")
-    monkeypatch.setenv("PANEL_TOKEN", "")                  # 置空:验证默认值取自 .env
-    monkeypatch.setenv("PANEL_BASE", "http://127.0.0.1:8081")
-    spec.loader.exec_module(mod)
-    monkeypatch.setattr(mod, "_ENV_FILE", env_file)
+    monkeypatch.setattr(mod, "_ENV_FILE", env_file)         # 令牌默认值改指临时 .env(不读真栈配置)
     calls = []
 
     def _fake_request(method, url, params=None, json=None, headers=None, timeout=None, trust_env=True):
@@ -418,7 +442,43 @@ def _load_mcp(monkeypatch, tmp_path):
 def test_mcp_token_default_from_env_file(monkeypatch, tmp_path):
     mod, _ = _load_mcp(monkeypatch, tmp_path)
     assert mod._default_token() == "tok-from-env"
-    assert mod.PANEL == "http://127.0.0.1:8081"
+    assert mod.PANEL == "http://127.0.0.1:%d" % _STACK_PORT
+
+
+def test_mcp_defaults_follow_stack(monkeypatch, tmp_path):
+    """不给 PANEL_BASE/PANEL_TOKEN:默认面板端口、server 名、.env 路径全跟脚本所在栈走
+    (两栈 scripts/ 下是同一份文件,放进哪个栈就连哪个栈)"""
+    mod = _load_script(monkeypatch, "feiyu_channel_mcp.py", panel_base=None)
+    assert mod.PANEL == "http://127.0.0.1:%d" % _STACK_PORT
+    suffix = "dafeiyu" if _STACK_IS_DAFEIYU else "local"
+    assert mod.mcp.name == "feiyu-channel-" + suffix
+    assert mod._STACK["env_file"] == _SCRIPTS_DIR.parent / ".env"
+
+
+def test_mcp_panel_base_overrides_default(monkeypatch, tmp_path):
+    """显式给了 PANEL_BASE:以环境变量为准(去尾斜杠)"""
+    mod = _load_script(monkeypatch, "feiyu_channel_mcp.py", panel_base="http://10.0.0.5:9999/")
+    assert mod.PANEL == "http://10.0.0.5:9999"
+
+
+def test_bot_mcp_defaults_follow_stack(monkeypatch, tmp_path):
+    """反向 MCP 薄壳同样按位置判栈:默认面板端口 + server 名 chatbot-<后缀>"""
+    mod = _load_script(monkeypatch, "bot_mcp_server.py", panel_base=None)
+    assert mod.PANEL == "http://127.0.0.1:%d" % _STACK_PORT
+    assert mod.mcp.name == "chatbot-" + ("dafeiyu" if _STACK_IS_DAFEIYU else "local")
+
+
+def test_stack_env_rejects_unknown_location(monkeypatch, tmp_path):
+    """脚本不在任何栈目录下:明确报错,而不是悄悄连到别的栈"""
+    mod = _load_script(monkeypatch, "nekowhale_sync.py", panel_base=None)
+    with pytest.raises(RuntimeError):
+        mod.resolve_stack(str(tmp_path / "scripts" / "x.py"))
+
+
+def test_sync_scripts_redis_port_follows_stack(monkeypatch, tmp_path):
+    """nekowhale 同步脚本默认 redis 端口跟栈(6390 / 6380)"""
+    mod = _load_script(monkeypatch, "nekowhale_sync.py", panel_base=None)
+    assert mod._STACK["redis_port"] == (6380 if _STACK_IS_DAFEIYU else 6390)
 
 
 def test_mcp_tools_forward_to_rest(monkeypatch, tmp_path):
