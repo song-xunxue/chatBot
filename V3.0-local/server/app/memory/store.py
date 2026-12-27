@@ -28,9 +28,14 @@ V2.0 适配(M2):Working 层委托 V2.0 chat_store(block 三层)。
 变更说明：
   1. 双栈同步+模块化:遗忘/恢复的世界书同步由内联调用改为记忆事件 fact_forgotten
      (memory/hooks,有世界书的栈订阅;Vdafeiyu 栈无监听 = 空操作),行为不变
+
+2026-12-27
+  1. 编辑时同步关联核心事实，发送核心变更和物理删除事件，兼容一次性迭代器。
 """
 import json
+import logging
 import time
+from dataclasses import replace
 from typing import Iterable
 
 from redis.asyncio import Redis
@@ -38,6 +43,8 @@ from redis.asyncio import Redis
 from memory import hooks
 from memory.models import MemoryItem, EpisodicEntry, CoreFact
 from storage import chat_store
+
+logger = logging.getLogger(__name__)
 
 # 键模板(统一 mychat: 前缀)
 _K_CORE = "mychat:mem:{oid}:core"
@@ -55,9 +62,18 @@ async def get_core(redis: Redis, oid: str) -> list[CoreFact]:
     return [CoreFact.from_dict(d) for d in json.loads(raw)]
 
 
-async def set_core(redis: Redis, oid: str, facts: list[CoreFact]) -> None:
+async def set_core(redis: Redis, oid: str, facts: list[CoreFact], *,
+                   previous: list[CoreFact] | None = None) -> None:
+    """传入变更前的快照以通知扩展。无快照的原始导入仍仅写主存。"""
     payload = json.dumps([f.to_dict() for f in facts], ensure_ascii=False)
     await redis.set(_K_CORE.format(oid=oid), payload)
+    if previous is not None:
+        old = {f.key: f for f in previous}
+        new = {f.key: f for f in facts}
+        await hooks.emit("core_changed", redis, oid, {
+            "updated": [f for k, f in new.items() if old.get(k) != f],
+            "removed": list(old.keys() - new.keys()),
+        })
 
 
 # ===== Episodic 情景记忆摘要(ZSet, score=ts)=====
@@ -127,18 +143,37 @@ async def touch_long_term(redis: Redis, oid: str, mids: Iterable[str]) -> None:
     now = int(time.time() * 1000)
     for mid in mids:
         m = await get_long_term(redis, oid, mid)
-        if m:
+        if m and not m.forgotten:
             m.last_access_ts = now
             m.access_count += 1
             await upsert_long_term(redis, oid, m)
 
 
-async def _prune_core_by_mids(redis: Redis, oid: str, mids: set) -> None:
-    """移除 source_mid 命中 mids 的 core 条目(P0-3 联动清理,2026-11-08)"""
+def resolve_core_sources(core: list[CoreFact], items: list[MemoryItem]) -> list[CoreFact]:
+    """老条目仅在同一对象内正文完全一致、来源唯一时补关联。独立锁定条目保持原样。"""
+    if not any(not f.source_mid and not f.locked for f in core):
+        return core
+    by_content = {}
+    for item in items:
+        by_content[item.content] = item.id if item.content not in by_content else ""
+    return [replace(f, source_mid=by_content[f.content])
+            if not f.source_mid and not f.locked and f.content and by_content.get(f.content) else f
+            for f in core]
+
+
+async def _core_for_change(redis: Redis, oid: str) -> list[CoreFact]:
     core = await get_core(redis, oid)
+    if any(not f.source_mid and not f.locked for f in core):
+        items = await get_all_long_term(redis, oid, include_forgotten=True)
+        return resolve_core_sources(core, items)
+    return core
+
+
+async def _prune_core_by_mids(redis: Redis, oid: str, mids: set, core: list[CoreFact]) -> None:
+    """移除 source_mid 命中 mids 的 core 条目(P0-3 联动清理,2026-11-08)"""
     kept = [c for c in core if c.source_mid not in mids]
     if len(kept) != len(core):
-        await set_core(redis, oid, kept)
+        await set_core(redis, oid, kept, previous=core)
 
 
 async def mark_forgotten(redis: Redis, oid: str, mids: Iterable[str],
@@ -160,9 +195,10 @@ async def mark_forgotten(redis: Redis, oid: str, mids: Iterable[str],
     # 身份常驻注入)。恢复(forgotten=False)不回填 core(重新升级走正常路径)。软失败。
     if forgotten:
         try:
-            await _prune_core_by_mids(redis, oid, set(mids))
+            core = await _core_for_change(redis, oid)
+            await _prune_core_by_mids(redis, oid, set(mids), core)
         except Exception:
-            pass
+            logger.warning("遗忘后的核心记忆清理失败", exc_info=True)
 
 
 async def restore_long_term(redis: Redis, oid: str, mids: Iterable[str]) -> None:
@@ -171,17 +207,22 @@ async def restore_long_term(redis: Redis, oid: str, mids: Iterable[str]) -> None
 
 async def delete_long_term(redis: Redis, oid: str, mids: Iterable[str]) -> None:
     """物理删除长期记忆条目(HDEL)+ 关联向量(2026-07-07:向量独立 key,一并清防脏)"""
+    mids = list(mids)
+    if not mids:
+        return
+    core = await _core_for_change(redis, oid)
     pipe = redis.pipeline()
-    pipe.hdel(_K_LONG.format(oid=oid), *list(mids))
-    for mid in list(mids):
+    pipe.hdel(_K_LONG.format(oid=oid), *mids)
+    for mid in mids:
         pipe.delete(_K_VEC.format(oid=oid, mid=mid))
     await pipe.execute()
+    await hooks.emit("fact_deleted", redis, oid, mids)
 
     # 2026-11-08 P0-3(core 治理):物理删除联动清理 core 层(source_mid 命中即移除,防记忆鬼影)
     try:
-        await _prune_core_by_mids(redis, oid, set(mids))
+        await _prune_core_by_mids(redis, oid, set(mids), core)
     except Exception:
-        pass
+        logger.warning("删除后的核心记忆清理失败", exc_info=True)
 
 
 async def set_locked(redis: Redis, oid: str, mid: str, locked: bool) -> bool:
@@ -207,6 +248,8 @@ async def update_long_term(redis: Redis, oid: str, mid: str, *,
     m = await get_long_term(redis, oid, mid)
     if not m:
         return False
+    content_changed = content is not None and content != m.content
+    core = await _core_for_change(redis, oid) if content_changed else []
     if content is not None:
         m.content = content
     if category is not None:
@@ -224,6 +267,13 @@ async def update_long_term(redis: Redis, oid: str, mid: str, *,
     if tier is not None:
         m.tier = int(tier)
     await upsert_long_term(redis, oid, m)
+    if content_changed:
+        # 内容已变，旧向量不可复用。下次启用嵌入检索时会自动补算。
+        await redis.delete(_K_VEC.format(oid=oid, mid=mid))
+        if any(f.source_mid == mid for f in core):
+            updated = [replace(f, content=m.content) if f.source_mid == mid else f for f in core]
+            await set_core(redis, oid, updated, previous=core)
+    await hooks.emit("fact_upserted", redis, oid, m)
     return True
 
 

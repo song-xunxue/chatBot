@@ -22,6 +22,9 @@
   1. 双栈同步+模块化:手动新增后的同步由内联世界书调用改为记忆事件 fact_upserted
      (memory/hooks,有世界书的栈订阅);手动编辑条目后同样发事件——原版编辑后不刷新,
      有世界书的栈条目一直陈旧到下次去重合并才更新(记忆改了,注入给模型的还是旧内容)
+
+2026-12-27
+  1. 编辑后由 store.update_long_term 统一发送事件，避免重复同步。
 """
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
@@ -158,9 +161,6 @@ async def edit_memory(object_id: str, mid: str, body: dict = Body(default={})):
     if not ok:
         raise HTTPException(status_code=404, detail="memory not found")
     updated = await store.get_long_term(redis, object_id, mid)
-    # 2026-11-26 记忆事件:手动编辑也是记忆内容变化(有世界书的栈借此刷新条目;监听异常由 emit 吞并)
-    if updated is not None:
-        await hooks.emit("fact_upserted", redis, object_id, updated)
     return updated.to_dict() if updated else {"updated": True}
 
 

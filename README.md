@@ -1,5 +1,7 @@
 # MyChat — 智能陪伴聊天机器人
 
+**[双栈开发计划与阶段验收（M1～M9）](DEVELOPMENT_PLAN.md)** · [世界书设计](V3.0-local/docs/09-世界书设计.md)
+
 > 日期: 2026-06-15（2026-10-27 更新状态与 AI 访客条目）
 > 状态: V3.0 本地双栈运行中（标准 QQ 号 + NapCat/OneBot v11；2026-10-27 全文重写）
 
@@ -41,4 +43,4 @@
 
 - V3.0-local 栈一键启动：`V3.0-local/scripts/start-qingxun.ps1`（幂等无窗，Redis 6390 → server 8091 → NapCat）
 - 大肥鱼栈一键启动：`Vdafeiyu/scripts/start-dafeiyu.ps1`（Redis 6380 → server 8081 → NapCat）
-- 测试：`cd V3.0-local/server && python -m pytest -q`（696 测）/ `cd Vdafeiyu/server && python -m pytest -q`（603 测）
+- 在对应栈的 `server` 下用项目环境运行 `python -m pytest -q`。测试基线与验证范围见[开发计划](DEVELOPMENT_PLAN.md)。

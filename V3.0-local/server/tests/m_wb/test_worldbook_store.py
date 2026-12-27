@@ -317,8 +317,9 @@ async def test_stack_extensions_registers_worldbook_listeners():
     hooks.reset_for_tests()
     assert hooks.get_memory_injector("worldbook") is worldbook_runtime.inject
     names = {e: [getattr(f, "__name__", "") for f in fns] for e, fns in hooks._listeners.items()}
-    assert set(names) == {"fact_upserted", "episodic_appended", "reflection_appended", "fact_forgotten"}
-    assert len(names["fact_upserted"]) == 1            # 幂等:多次 register 不重复订阅
+    assert set(names) == {"fact_upserted", "episodic_appended", "reflection_appended",
+                          "fact_forgotten", "fact_deleted", "core_changed"}
+    assert all(len(listeners) == 1 for listeners in names.values())
     hooks.reset_for_tests()
 
 

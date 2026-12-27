@@ -9,6 +9,8 @@
      单个监听者抛异常只记 warning,不影响其它监听者,绝不阻塞记忆主链路(与原内联 try/except 等价)。
      现有事件:
        fact_upserted        长期记忆新建或去重合并                     载荷 MemoryItem
+       fact_deleted         物理删除事实                               载荷 mid 列表
+       core_changed         核心条目变动                               载荷 updated 条目及 removed 键
        episodic_appended    情景摘要落库                                 载荷 EpisodicEntry
        reflection_appended  反思落库                                     载荷 str
        fact_forgotten       遗忘/恢复(所有路径收口于 store.mark_forgotten)
@@ -27,6 +29,9 @@ register() 须幂等(重复调用不重复订阅),加载失败或文件不存在
 变更说明：
   1. 新建:记忆事件总线(4 事件)+ 记忆注入策略登记;世界书的同步/注入由共用核心的
      内联调用改为经本模块解耦(V3.0-local 栈的扩展登记模块订阅;Vdafeiyu 栈无该文件)
+
+2026-12-27
+  1. 增加核心条目变动、长期记忆物理删除两种事件。
 """
 import importlib
 import importlib.util

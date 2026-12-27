@@ -1,6 +1,6 @@
 """
 世界书存储(Redis 原语)+ 自动条目同步 + 命中记账(docs/09 §2.6/§3/§5)
-键设计(全局,无 oid——V3.0 单人接管号,世界书跨会话共享):
+键设计(统一索引，手工设定共享，自动条目按 source_ref 中的对象隔离):
   mychat:wb:entry:{id}            hash(字段=WbEntry.to_dict 扁平键)
   mychat:wb:ids                   zset(score=created_ts, member=id)
   mychat:wb:by_key:{归一key}      set(member=id;keys 反向索引,改 keys 时清理旧索引)
@@ -15,6 +15,9 @@
   1. 新建:条目 CRUD + by_ref 幂等 upsert + record_injection 记账(hits/last_hit_at/
      last_injected_at + 全局 stats 跨日滚动) + sync_from_memory/sync_forget/
      sync_episodic 自动同步 + rebuild_auto 全量重建(迁移脚本/REST rebuild 共用)
+
+2026-12-27
+  1. 统一对象归属解析，重建包含最新反思，清理已物理删除的事实副本。
 """
 import logging
 import re
@@ -170,15 +173,11 @@ async def find_by_ref(redis: Redis, source: str, source_ref: str) -> WbEntry | N
     return await get_entry(redis, eid) if eid else None
 
 
-def _ref_owner(source_ref: str) -> str:
-    """从条目 source_ref 解析所属 oid。三种形态:core:{oid}:{key} / epi:{oid}:{eid} /
-    {oid}:{mid}(长期记忆)。解析不出(手写/脏值)返空串"""
-    ref = str(source_ref or "")
-    for prefix in ("core:", "epi:"):
-        if ref.startswith(prefix):
-            ref = ref[len(prefix):]
-            break
-    return ref.split(":", 1)[0] if ":" in ref else ""
+async def delete_by_ref(redis: Redis, source: str, ref: str) -> None:
+    """撤销派生条目，反向索引与内容不符时不误删其他对象的数据。"""
+    entry = await find_by_ref(redis, source, ref)
+    if entry and entry.source == source and entry.source_ref == ref:
+        await delete_entry(redis, entry.id)
 
 
 async def delete_all_auto(redis: Redis, oids: list[str] | None = None) -> int:
@@ -195,7 +194,8 @@ async def delete_all_auto(redis: Redis, oids: list[str] | None = None) -> int:
     for e in entries:
         if e.source not in worldbook.AUTO_SOURCES:
             continue
-        if owners is not None and _ref_owner(e.source_ref) not in owners:
+        ref = worldbook.parse_ref(e)
+        if owners is not None and (ref is None or ref.owner not in owners):
             continue
         await delete_entry(redis, e.id)
         n += 1
@@ -287,6 +287,9 @@ async def sync_from_memory(redis: Redis, oid: str, item, *, force_new: bool = Fa
         ref = f"{oid}:{item.id}"
         exist = await find_by_ref(redis, wb_src, ref)
         if exist and not force_new:
+            exist.owner_oid = oid
+            if exist.title == exist.content[:16]:
+                exist.title = normalize_viewpoint(item.content)[:16]
             exist.content = normalize_viewpoint(item.content)
             # 2026-11-12 P1-5:tags 优先占位(人工/抽取语义标签触发价值高于自动 2-gram),
             # auto_keys 补位——原顺序 tags 排尾,keys[:8] 截断常把 tags 挤掉
@@ -296,8 +299,9 @@ async def sync_from_memory(redis: Redis, oid: str, item, *, force_new: bool = Fa
                     keys.append(k)
             exist.keys = keys[:8]
             exist.weight = max(0.0, min(1.0, float(getattr(item, "useful_score", 0.5))))
-            exist.token_estimate = worldbook.estimate_tokens(item.content)
-            exist.enabled = not getattr(item, "forgotten", False)
+            exist.token_estimate = worldbook.estimate_tokens(exist.content)
+            # 普通编辑和去重合并不能覆盖面板停用。显式恢复通过 sync_forget 处理。
+            exist.enabled = exist.enabled and not getattr(item, "forgotten", False)
             return await upsert_entry(redis, exist)
         content = normalize_viewpoint(item.content)
         keys = [str(t) for t in (getattr(item, "tags", []) or []) if t]
@@ -315,6 +319,7 @@ async def sync_from_memory(redis: Redis, oid: str, item, *, force_new: bool = Fa
             probability=default["probability"],
             enabled=not getattr(item, "forgotten", False),
             source=wb_src,
+            owner_oid=oid,
             source_ref=ref,
             weight=max(0.0, min(1.0, float(getattr(item, "useful_score", 0.5)))),
         ))
@@ -332,9 +337,11 @@ async def sync_core_fact(redis: Redis, oid: str, fact) -> WbEntry | None:
         exist = await find_by_ref(redis, "memory", ref)
         content = normalize_viewpoint(content)
         if exist:
+            exist.owner_oid = oid
+            if exist.title == exist.content[:16]:
+                exist.title = content[:16]
             exist.content = content
             exist.token_estimate = worldbook.estimate_tokens(content)
-            exist.enabled = True
             return await upsert_entry(redis, exist)
         return await upsert_entry(redis, WbEntry(
             id=worldbook.new_entry_id(),
@@ -345,6 +352,7 @@ async def sync_core_fact(redis: Redis, oid: str, fact) -> WbEntry | None:
             order=50,
             position="before_memories",
             source="memory",
+            owner_oid=oid,
             source_ref=ref,
             weight=1.0,
         ))
@@ -361,6 +369,7 @@ async def sync_episodic(redis: Redis, oid: str, entry) -> WbEntry | None:
         summary = normalize_viewpoint(getattr(entry, "summary", "") or "")
         exist = await find_by_ref(redis, "summary", ref)
         if exist:
+            exist.owner_oid = oid
             exist.content = summary
             exist.keys = worldbook.auto_keys(summary)
             exist.token_estimate = worldbook.estimate_tokens(summary)
@@ -376,6 +385,7 @@ async def sync_episodic(redis: Redis, oid: str, entry) -> WbEntry | None:
             position=default["position"],
             probability=default["probability"],
             source="summary",
+            owner_oid=oid,
             source_ref=ref,
             weight=0.5,
         ))
@@ -397,6 +407,7 @@ async def sync_reflection(redis: Redis, oid: str, reflection: str) -> WbEntry | 
             return None
         exist = await find_by_ref(redis, "summary", ref)
         if exist:
+            exist.owner_oid = oid
             exist.content = content
             exist.keys = worldbook.auto_keys(content)
             exist.token_estimate = worldbook.estimate_tokens(content)
@@ -412,6 +423,7 @@ async def sync_reflection(redis: Redis, oid: str, reflection: str) -> WbEntry | 
             position="tail",
             probability=0.5,
             source="summary",
+            owner_oid=oid,
             source_ref=ref,
             weight=0.5,
         ))
@@ -440,7 +452,7 @@ async def sync_forget(redis: Redis, oid: str, mids, forgotten: bool) -> None:
 async def rebuild_auto(redis: Redis, oids: list[str], *, dry_run: bool = False) -> dict:
     """从现有记忆体系全量重建自动条目(幂等:先删全部 AUTO_SOURCES 条目再按当前数据重建,
     重复执行结果一致;manual 条目不受影响)。来源:long_term(遗忘→disabled)+
-    core(→always)+episodic(→summary)。返回 {"created","disabled","oids"}(dry_run 只统计)"""
+    core(→always)+episodic 和最新反思(→summary)。返回 {"created","disabled","oids"}(dry_run 只统计)"""
     from memory import store as mem_store
     created = disabled = 0
     if not dry_run:
@@ -449,8 +461,14 @@ async def rebuild_auto(redis: Redis, oids: list[str], *, dry_run: bool = False) 
         await delete_all_auto(redis, oids=oids)
     for oid in oids:
         items = await mem_store.get_all_long_term(redis, oid, include_forgotten=True)
-        core = await mem_store.get_core(redis, oid)
+        core = mem_store.resolve_core_sources(await mem_store.get_core(redis, oid), items)
+        active_mids = {m.id for m in items if not m.forgotten}
         epis = await mem_store.get_episodic(redis, oid, limit=100)
+        reflections = await mem_store.get_reflections(redis, oid, limit=1)
+        if reflections:
+            latest = reflections[0].get("reflection", "")
+            if latest and (dry_run or await sync_reflection(redis, oid, latest)):
+                created += 1
         for m in items:
             if dry_run:
                 if m.forgotten:
@@ -466,6 +484,8 @@ async def rebuild_auto(redis: Redis, oids: list[str], *, dry_run: bool = False) 
             else:
                 disabled += 1
         for f in core:
+            if f.source_mid and f.source_mid not in active_mids:
+                continue
             if dry_run:
                 created += 1
                 continue

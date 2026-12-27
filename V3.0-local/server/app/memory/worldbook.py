@@ -12,6 +12,9 @@ Entry 模型 + keys 归一化匹配(大小写/全半角) + key_regex/secondary_k
   1. 新建:WbEntry dataclass + normalize_for_match/estimate_tokens/match_entry/
      collect_candidates/filter_entries/sort_entries/budget_trim/render_sections/
      select_for_injection(一站式) + auto_keys(自动条目 keys 提取)
+
+2026-12-27
+  1. 统一解析自动条目归属，裁剪前按事实去重。
 """
 import json
 import random
@@ -128,6 +131,7 @@ class WbEntry:
     last_injected_at: int = 0                      # 上次真实注入时间(冷却基准)
     created_ts: int = 0
     updated_ts: int = 0
+    owner_oid: str = ""                            # 新自动条目显式记录对象，旧条目从 source_ref 恢复
 
     def __post_init__(self):
         now = int(time.time() * 1000)
@@ -182,7 +186,8 @@ class WbEntry:
         position = raw.get("position", "before_memories")
         position = position if position in POSITIONS else "before_memories"
         source = raw.get("source", "manual")
-        source = source if source in SOURCES else "manual"
+        valid_source = source in SOURCES
+        source = source if valid_source else "manual"
         keys = WbEntry._list_field(raw.get("keys", []))
         secondary = WbEntry._list_field(raw.get("secondary_keys", []))
         return cls(
@@ -198,7 +203,8 @@ class WbEntry:
             probability=max(0.0, min(1.0, float(raw.get("probability", 1.0)))),
             cooldown_minutes=max(0, int(raw.get("cooldown_minutes", 0))),
             token_estimate=max(0, int(raw.get("token_estimate", 0))),
-            enabled=WbEntry._bool_field(raw.get("enabled", True), True),
+            # 非法来源仍兼容面板枚举，但不能因此获得公共手写条目的注入权限。
+            enabled=valid_source and WbEntry._bool_field(raw.get("enabled", True), True),
             source=source,
             source_ref=str(raw.get("source_ref", "") or ""),
             weight=max(0.0, float(raw.get("weight", 1.0))),
@@ -207,7 +213,48 @@ class WbEntry:
             last_injected_at=int(raw.get("last_injected_at", 0)),
             created_ts=int(raw.get("created_ts", 0)),
             updated_ts=int(raw.get("updated_ts", 0)),
+            owner_oid=str(raw.get("owner_oid", "") or ""),
         )
+
+
+@dataclass(frozen=True)
+class SourceRef:
+    """归属和键分开存放，核心键内部可以继续包含冒号。"""
+    owner: str
+    kind: str
+    key: str = ""
+
+
+def parse_ref(entry: WbEntry) -> SourceRef | None:
+    """按已有来源格式严格解析。无法确认归属的自动条目不参与注入或按对象重建。"""
+    ref = entry.source_ref
+    if entry.source == "summary":
+        if ref.startswith("reflect:"):
+            oid = ref.removeprefix("reflect:")
+            if not oid or (entry.owner_oid and entry.owner_oid != oid):
+                return None
+            return SourceRef(oid, "reflect")
+        if not ref.startswith("epi:"):
+            return None
+        kind, ref = "epi", ref.removeprefix("epi:")
+    elif entry.source == "memory" and ref.startswith("core:"):
+        kind, ref = "core", ref.removeprefix("core:")
+    elif entry.source in ("memory", "diary", "dream", "roleplay"):
+        kind = "fact"
+    else:
+        return None
+    if entry.owner_oid:
+        owner = entry.owner_oid
+        if not ref.startswith(owner + ":"):
+            return None
+        key = ref[len(owner) + 1:]
+    elif kind == "core":
+        owner, _, key = ref.partition(":")
+    else:
+        owner, _, key = ref.rpartition(":")
+    if not owner or not key or (kind != "core" and ":" in key):
+        return None
+    return SourceRef(owner, kind, key)
 
 
 # ================ 匹配(docs/09 §2.1) ================
@@ -330,9 +377,23 @@ def render_sections(entries: list[WbEntry], now_ms: int | None = None) -> dict[s
     return {pos: "\n".join(lines) for pos, lines in sections.items()}
 
 
+def _unique_facts(ordered: list[WbEntry], fact_mids: dict[str, str]) -> list[WbEntry]:
+    """同一事实优先保留常驻副本，其他情况遵循原排序。未绑定事实的条目不参与去重。"""
+    seen = set()
+    unique = []
+    for entry in sorted(ordered, key=lambda e: e.mode != "always"):
+        mid = fact_mids.get(entry.id)
+        if mid:
+            if mid in seen:
+                continue
+            seen.add(mid)
+        unique.append(entry)
+    return unique
+
+
 def select_for_injection(entries: list[WbEntry], texts: list[str], now_ms: int,
                          budget: int = 2000, max_entries: int = 12,
-                         rng: random.Random | None = None) -> dict:
+                         rng: random.Random | None = None, *, fact_mids: dict[str, str] | None = None) -> dict:
     """一站式注入选择(纯逻辑组合,worldbook_runtime 调):收集→过滤→排序→裁剪→渲染。
     返回 {"sections": {position: text}, "kept": [WbEntry], "dropped": [WbEntry],
           "tokens": kept token 合计, "hit_ids": [id](含被概率/冷却/裁剪刷掉的命中条目)}"""
@@ -340,6 +401,8 @@ def select_for_injection(entries: list[WbEntry], texts: list[str], now_ms: int,
     hit_ids = [e.id for e in candidates]
     survived = filter_entries(candidates, now_ms, rng=rng)
     ordered = sort_entries(survived)
+    if fact_mids:
+        ordered = _unique_facts(ordered, fact_mids)
     kept, dropped = budget_trim(ordered, budget, max_entries=max_entries)
     return {
         "sections": render_sections(kept, now_ms),   # P0-5:传入 now_ms 出时间标注

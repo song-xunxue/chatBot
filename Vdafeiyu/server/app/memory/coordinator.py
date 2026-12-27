@@ -40,6 +40,9 @@ per-oid 锁(RMW 一致性)、上限淘汰+物理清理、单例双检锁+初始�
      fact_upserted/episodic_appended/reflection_appended),由各栈扩展登记模块按需订阅
      (V3.0-local 栈 memory/stack_extensions.py 订阅 → 世界书同步;Vdafeiyu 栈无该文件 = 无监听);
      删 _sync_worldbook。行为不变:无监听 = 空操作,监听异常照旧吞并告警
+
+2026-12-27
+  1. 分开候选排序与最终访问计数。核心事实晋升、淘汰时通知扩展。
 """
 import asyncio
 import logging
@@ -126,6 +129,24 @@ class MemoryCoordinator:
         """per-object 锁:串行化同一对象的读-改-写,避免 access_count/去重并发覆盖"""
         return self._locks.setdefault(oid, asyncio.Lock())
 
+    async def select_long_term(self, object_id: str, query: str, candidates: list[MemoryItem],
+                               top_k: int) -> list[MemoryItem]:
+        """只从给定的有效候选中选取，不计访问。调用方完成最终裁剪后再记账。"""
+        from core.config import settings
+        if not candidates or top_k <= 0:
+            return []
+        ranked = self.retriever.rank(candidates, query)
+        ranked = await self._embedding_rerank(object_id, query, candidates, ranked)
+        if settings.memory_weighted_sample and ranked:
+            return sample_weighted(ranked, top_k)
+        return [m for _, m in ranked[:top_k]]
+
+    async def record_recall(self, object_id: str, mids: list[str]) -> None:
+        """只为本轮最终采用的事实记一次访问，沿用对象锁。"""
+        if mids and self.redis is not None:
+            async with self._lock(object_id):
+                await store.touch_long_term(self.redis, object_id, dict.fromkeys(mids))
+
     async def retrieve(self, object_id: str, query: str, top_k: int = 5,
                        working_messages: list | None = None) -> RecallResult:
         """检索四层记忆(首个 token 前完成);召回即访问更新统计(持 per-oid 锁)"""
@@ -133,21 +154,12 @@ class MemoryCoordinator:
         if self.redis is None:
             return RecallResult(working=working)
         try:
-            from core.config import settings
             core = await store.get_core(self.redis, object_id)
             episodic = await store.get_episodic(self.redis, object_id, limit=3)
             long_all = await store.get_all_long_term(self.redis, object_id)
-            # M4:rank 打分后按 config 决定 加权随机召回(避确定性偏见)/ 确定性 top-K
-            ranked = self.retriever.rank(long_all, query)
-            ranked = await self._embedding_rerank(object_id, query, long_all, ranked)
-            if settings.memory_weighted_sample and ranked:
-                long_hits = sample_weighted(ranked, top_k)
-            else:
-                long_hits = [m for _, m in ranked[:top_k]]
+            long_hits = await self.select_long_term(object_id, query, long_all, top_k)
             hit_mids = [m.id for m in long_hits]
-            if hit_mids:
-                async with self._lock(object_id):
-                    await store.touch_long_term(self.redis, object_id, hit_mids)
+            await self.record_recall(object_id, hit_mids)
             return RecallResult(core=core, working=working, episodic=episodic,
                                 long_term=long_hits, hit_mids=hit_mids)
         except Exception as e:
@@ -215,7 +227,7 @@ class MemoryCoordinator:
             logger.warning("embed_fact 失败,降级: %s", e)
             return None
 
-    async def _upsert_core_fact(self, oid: str, fact: dict) -> None:
+    async def _upsert_core_fact(self, oid: str, fact: dict, *, source_mid: str = "") -> None:
         """高重要度事实升级到 core 层(常驻注入,2026-07-07 优化4)。
         按 content 归一化 + Jaccard 去重(避免核心记忆重复堆积)。
         core 层在 retrieve 取全量 + render 常驻注入,不靠检索运气。
@@ -230,16 +242,14 @@ class MemoryCoordinator:
         for cf in core_list:
             if _normalize(cf.content) == _normalize(content) or _similar(cf.content, content):
                 return   # 已存在(去重)
-        # source_mid 反查:按归一化 content 匹配 long_term 取 mid(core 升级低频,一次全量可接受)
-        source_mid = ""
-        try:
+        # 实时晋升传入合并后的事实编号。仅独立调用者需要按正文反查。
+        if not source_mid:
             for m in await store.get_all_long_term(self.redis, oid):
                 if _normalize(m.content) == _normalize(content):
                     source_mid = m.id
                     break
-        except Exception:
-            logger.warning("core source_mid 反查失败(空值继续)", exc_info=True)
         from memory.models import CoreFact
+        previous = core_list.copy()
         core_list.append(CoreFact(
             key=f"{fact.get('category', 'fact')}:{_normalize(content)[:32]}",
             content=content,
@@ -254,7 +264,7 @@ class MemoryCoordinator:
                 break   # 全部 locked,不淘汰
             core_list.pop(idx)
             removed += 1
-        await store.set_core(self.redis, oid, core_list)
+        await store.set_core(self.redis, oid, core_list, previous=previous)
         if removed:
             logger.info("core 上限淘汰 %d 条(max=%d,余 %d)", removed, max_core, len(core_list))
 
@@ -384,15 +394,15 @@ class MemoryCoordinator:
                         if delta:
                             for f in facts:
                                 f["importance"] = max(0.0, min(1.0, float(f.get("importance", 0.5)) + delta))
-                    existing = await store.get_all_long_term(self.redis, oid)  # 本批只拉一次
                     async with self._lock(oid):
+                        existing = await store.get_all_long_term(self.redis, oid)
                         for f in facts:
-                            await self._upsert_fact_dedup(oid, f, existing)
-                            # 2026-07-07 优化4:高重要度/关系事实升级 core 层(常驻注入)
-                            # 2026-08-13 补:useful_score 达 T2 阈值也升 core(高频巩固常驻)
+                            item, _ = await self._write_fact(oid, f, existing)
+                            # 合并后的正文可能与抽取结果不同，沿用真实存储的内容和编号。
                             if (float(f.get("importance", 0)) >= 0.8
                                     or f.get("category") == "relationship"):
-                                await self._upsert_core_fact(oid, f)
+                                if not item.forgotten:
+                                    await self._upsert_core_fact(oid, {**f, "content": item.content}, source_mid=item.id)
             # 2026-07-07 拟人化:自动学用户称呼(每轮扫 working span,用户自报"叫我X"则更新 persona.user_alias)
             try:
                 await self._learn_user_alias(oid)
@@ -433,7 +443,7 @@ class MemoryCoordinator:
 
     async def upsert_facts_batch(self, oid: str, facts: list[dict]) -> dict:
         """公开:批量写入长期事实(2026-07-07 roleplay→long_term 用)。
-        持 _lock(oid) 一次 + 拉 existing 一次 + 循环 _upsert_fact_dedup,对齐 on_turn_complete
+        持 _lock(oid) 一次 + 拉 existing 一次 + 循环 _write_fact,对齐 on_turn_complete
         批量模式,让同批 facts 互相去重(避免逐条 upsert_fact 的 N 次锁竞争 + 同批不去重堆积)。
         每条 fact 可含 source(默认 dialog);走公开入口不调 _upsert_core_fact → roleplay fact
         不升级 core(天然防 core 污染)。返回 {written, skipped_dup, written_mids}。
@@ -446,25 +456,28 @@ class MemoryCoordinator:
         async with self._lock(oid):
             existing = await store.get_all_long_term(self.redis, oid)
             for f in facts:
-                # _upsert_fact_dedup 返回 True=新写入 / False=命中去重合并
-                created = await self._upsert_fact_dedup(oid, f, existing)
+                item, created = await self._write_fact(oid, f, existing)
                 if created:
                     written += 1
-                    # existing 尾部即新建条目(_upsert_fact_dedup 内 append)
-                    if existing:
-                        written_mids.append(existing[-1].id)
+                    written_mids.append(item.id)
                 else:
                     skipped_dup += 1
         return {"written": written, "skipped_dup": skipped_dup, "written_mids": written_mids}
 
     async def _upsert_fact_dedup(self, oid: str, fact: dict,
                                  existing: list | None = None) -> bool:
+        """保留批量导入的布尔返回约定，是否新增与实际写入的事实分开处理。"""
+        _, created = await self._write_fact(oid, fact, existing)
+        return created
+
+    async def _write_fact(self, oid: str, fact: dict,
+                          existing: list | None = None) -> tuple[MemoryItem, bool]:
         """事实去重合并 + 写向量(2026-07-07 优化2:语义去重 cosine 优先,降级 Jaccard);
         existing 复用避免重复 HGETALL;新增后调 _enforce_max_facts 上限淘汰。
         内部原语:调用方须持 _lock(oid)(on_turn_complete 批量 / consolidate_sleep 巩固 /
         upsert_facts_batch 批量);外部单条写入走公开 upsert_fact(自管锁,架构 #6)。
         source 从 fact.get('source','dialog') 读(2026-07-07,roleplay 抽取打 source='roleplay')。
-        返回 True=新写入 / False=命中已有去重合并(供 upsert_facts_batch 统计)。"""
+        返回最终事实和是否新写入，合并时返回原来的事实编号。"""
         from core.config import settings
         from memory.retriever import cosine_similarity
         if existing is None:
@@ -507,7 +520,7 @@ class MemoryCoordinator:
         if dup_found:
             # 2026-10-26 世界书同步:去重合并也是记忆内容变化,刷新对应条目(content/weight)
             await hooks.emit("fact_upserted", self.redis, oid, m)
-            return False
+            return m, False
         new = MemoryItem(
             id=f"mem_{uuid.uuid4().hex[:12]}",
             content=fact["content"],
@@ -527,7 +540,7 @@ class MemoryCoordinator:
         # 2026-10-26 世界书同步:记忆写入成功后 upsert 对应条目(幂等 by source_ref,
         # docs/09 §3;legacy 模式也同步——切模式时数据已就绪)
         await hooks.emit("fact_upserted", self.redis, oid, new)
-        return True
+        return new, True
 
     async def _enforce_max_facts(self, oid: str, items: list) -> None:
         """长期记忆超上限淘汰:按 importance 升序软遗忘最低分条目(locked 豁免)"""
@@ -540,6 +553,10 @@ class MemoryCoordinator:
         evict = [m.id for m in candidates[: len(items) - limit]]
         if evict:
             await store.mark_forgotten(self.redis, oid, evict)
+            # 本批继续使用同一批对象，不能重新合并或晋升刚淘汰的事实。
+            for item in candidates[:len(evict)]:
+                item.forgotten = True
+            items[:] = [m for m in items if not m.forgotten]
             logger.info("long_term 超限淘汰 oid=%s count=%d", oid, len(evict))
 
     async def forget_tick(self) -> int:
