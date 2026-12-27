@@ -42,16 +42,16 @@ powershell -File D:\code\Git_Local\ChatBot\Vdafeiyu\scripts\start-dafeiyu.ps1
 C:\Users\26904\.dsh\runtime\redis8\Redis-8.10.2-Windows-x64-msys2\redis-server.exe `
   --port 6380 --appendonly yes --dir D:\code\Git_Local\ChatBot\Vdafeiyu\.data\redis
 
-# 2. 后端（8081）——必须在 redis PING 通之后起，否则整进程退 FAKEREDIS 丢数据
+# 2. 后端（8081）——必须在 redis PING 通之后起，不可达时正式启动器会停止后端启动
 C:\Users\26904\anaconda3\envs\mychat\python.exe `
   D:\code\Git_Local\ChatBot\Vdafeiyu\server\scripts\local_dev.py `
-  --port 8081 --token 114507xX --no-seed
+  --port 8081 --require-redis --no-seed
 
 # 3. NapCat（QQ 那头）
 launcher\start-napcat.cmd
 ```
 
-面板：<http://127.0.0.1:8081>（token `114507xX`）
+面板：<http://127.0.0.1:8081>（登录请读取本栈 .env 的 ACCESS_TOKEN）
 
 ## 和 V3.0 / V3.0-local 的关系
 

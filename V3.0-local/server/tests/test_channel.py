@@ -13,6 +13,7 @@
 变更说明：
   1. 双栈同步(本文件两栈逐字一致):MCP 脚本测试改读本栈 scripts/ 下那一份,新增「默认值跟栈走」
      断言(面板端口/server 名/.env/redis 端口由脚本位置决定)、PANEL_BASE 覆盖、非栈目录报错
+  2. 派发请求带 timeout(同步等待的秒数)断言——DSH 侧 followup 只入队,插件据此自己盯回合收尾
 """
 import importlib.util
 import json
@@ -52,6 +53,7 @@ async def env(fake_redis, monkeypatch, tmp_path):
     await mood_service.seed_default_kinds(fake_redis)
     monkeypatch.setattr(settings, "channel_enable", True)
     monkeypatch.setattr(settings, "channel_owner_qq", "")
+    monkeypatch.setattr(settings, "channel_allowed_qq", "10001")
     return fake_redis
 
 
@@ -257,21 +259,27 @@ async def test_dispatch_posts_to_plugin_and_logs_task(env, fake_http):
     assert fake_http.last["url"] == "http://127.0.0.1:56274/feiyu-channel/send"
     assert fake_http.last["headers"] == {"X-Channel-Token": "ktok"}
     assert fake_http.last["json"] == {"task_id": rec["id"], "session_id": "s1",
-                                      "text": "帮我查一下 x 的用法", "allow_write": False, "wait": False}
+                                      "text": "帮我查一下 x 的用法", "allow_write": False,
+                                      "wait": False, "timeout": 0}
     assert (await service.get_task(env, rec["id"]))["status"] == "running"
     # 插件回 busy / 出异常:如实落账,不抛
     fake_http.reply = {"status": "busy", "error": "正忙"}
     rec2 = await service.dispatch(env, "s1", "再查个", wait=True)
     assert rec2["status"] == "busy" and rec2["wait"] is True
+    # 同步等待要把「本侧还能等多久」告诉插件(它得自己盯到小肥鱼这一轮收尾)
+    assert fake_http.last["json"]["wait"] is True
+    assert fake_http.last["json"]["timeout"] == settings.channel_dispatch_wait_default
+    rec_short = await service.dispatch(env, "s1", "再查个", wait=True, timeout=45)
+    assert rec_short["status"] == "busy" and fake_http.last["json"]["timeout"] == 45
     fake_http.raise_err = RuntimeError("connection refused")
     rec3 = await service.dispatch(env, "s1", "x")
-    assert rec3["status"] == "error" and "refused" in rec3["error"]
+    assert rec3["status"] == "unknown" and "核对" in rec3["error"]
 
 
-async def test_endpoint_static_fallback(env, monkeypatch):
+async def test_static_address_cannot_replace_authenticated_heartbeat(env, monkeypatch):
     from channel import service
     monkeypatch.setattr(settings, "channel_dsh_endpoint", "http://127.0.0.1:60000/")
-    assert await service.get_dsh_endpoint(env) == {"base": "http://127.0.0.1:60000", "token": ""}
+    assert await service.get_dsh_endpoint(env) == {}
     await service.register_sessions(env, [], endpoint={"base": "http://127.0.0.1:1", "token": "a"})
     assert (await service.get_dsh_endpoint(env))["base"] == "http://127.0.0.1:1"   # 上报值优先
 
@@ -413,6 +421,7 @@ def _load_script(monkeypatch, filename, *, panel_base="http://127.0.0.1:9999", t
     path = _SCRIPTS_DIR / filename
     monkeypatch.syspath_prepend(str(path.parent))
     monkeypatch.setenv("PANEL_TOKEN", token)
+    monkeypatch.delenv("CHANNEL_TOKEN", raising=False)
     if panel_base is None:
         monkeypatch.delenv("PANEL_BASE", raising=False)
     else:
@@ -427,7 +436,7 @@ def _load_mcp(monkeypatch, tmp_path):
     mod = _load_script(monkeypatch, "feiyu_channel_mcp.py",
                        panel_base="http://127.0.0.1:%d" % _STACK_PORT)
     env_file = tmp_path / ".env"
-    env_file.write_text("ACCESS_TOKEN=tok-from-env\n", encoding="utf-8")
+    env_file.write_text("ACCESS_TOKEN=tok-from-env\nCHANNEL_TOKEN=peer-fixture\n", encoding="utf-8")
     monkeypatch.setattr(mod, "_ENV_FILE", env_file)         # 令牌默认值改指临时 .env(不读真栈配置)
     calls = []
 
@@ -441,6 +450,8 @@ def _load_mcp(monkeypatch, tmp_path):
 
 def test_mcp_token_default_from_env_file(monkeypatch, tmp_path):
     mod, _ = _load_mcp(monkeypatch, tmp_path)
+    assert mod._default_token() == "peer-fixture"
+    monkeypatch.setattr(mod, "_ADMIN", True)
     assert mod._default_token() == "tok-from-env"
     assert mod.PANEL == "http://127.0.0.1:%d" % _STACK_PORT
 
@@ -499,7 +510,11 @@ def test_mcp_tools_forward_to_rest(monkeypatch, tmp_path):
     fn("feiyu_report_task_result")("tabc", "办好了", True)
     assert calls[-1]["url"].endswith("/api/v1/channel/task/tabc/result")
     fn("feiyu_status")()
+    assert calls[-1]["headers"]["X-Access-Token"] == "peer-fixture"
+    assert "无权" in fn("list_sessions")()
+    monkeypatch.setattr(mod, "_ADMIN", True)
     fn("list_sessions")()
+    assert calls[-1]["headers"]["X-Access-Token"] == "tok-from-env"
     fn("read_session_memory")("s1")
     assert calls[-1]["params"] == {"session_id": "s1"}
     fn("dispatch_task")("s1", "查 x", False, True)
@@ -521,6 +536,7 @@ def test_mcp_error_text(monkeypatch, tmp_path):
             return {"detail": "DSH 插件不在线"}
 
     monkeypatch.setattr(mod.httpx, "request", lambda *a, **k: _R())
+    monkeypatch.setattr(mod, "_ADMIN", True)
     fn = getattr(mod.dispatch_task, "fn", mod.dispatch_task)
     assert "失败 HTTP 503" in fn("s1", "x") and "不在线" in fn("s1", "x")
 
@@ -529,3 +545,42 @@ def test_mcp_error_text(monkeypatch, tmp_path):
 
     monkeypatch.setattr(mod.httpx, "request", _boom)
     assert "连不上大肥鱼服务" in fn("s1", "x")
+
+
+@pytest.mark.parametrize("admin", [False, True])
+async def test_mcp_roles_and_strict_bools(monkeypatch, tmp_path, admin):
+    """核对 FastMCP 实际注册表与参数校验，不连接真实客户端。"""
+    monkeypatch.setenv("CHANNEL_MCP_ADMIN", "1" if admin else "0")
+    mod = _load_script(monkeypatch, "feiyu_channel_mcp.py")
+    names = {t.name for t in await mod.mcp.list_tools()}
+    common = {"feiyu_status"}
+    if admin:
+        assert names == common | {"list_sessions", "read_session_memory", "dispatch_task", "task_status"}
+    else:
+        assert names == common | {"feiyu_chat", "feiyu_report_sessions", "feiyu_report_memory",
+                                  "feiyu_report_task_result"}
+    name = "dispatch_task" if admin else "feiyu_report_task_result"
+    payload = {"session_id": "s", "text": "测试", "allow_write": "false"} if admin else {
+        "task_id": "t", "text": "测试", "ok": "false"}
+    calls = []
+    monkeypatch.setattr(mod, "_call", lambda *a, **kw: calls.append(kw))
+    from mcp.server.fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError):
+        await mod.mcp.call_tool(name, payload)
+    assert not calls
+
+
+def test_missing_peer_token_never_uses_panel_token(monkeypatch, tmp_path):
+    mod = _load_script(monkeypatch, "feiyu_channel_mcp.py", token="admin-fixture")
+    monkeypatch.setattr(mod, "_ENV_FILE", tmp_path / "absent")
+    assert mod._default_token() == ""
+    assert "未配置" in mod._call("GET", "/api/v1/channel/status")
+
+
+def test_panel_mcp_reads_updated_token_without_restart(monkeypatch, tmp_path):
+    mod = _load_script(monkeypatch, "bot_mcp_server.py")
+    target = tmp_path / "fixture"
+    monkeypatch.setitem(mod._STACK, "env_file", target)
+    for value in ("test-before", "test-after"):
+        target.write_text(f"ACCESS_TOKEN={value}\n", encoding="utf-8")
+        assert mod._headers() == {"X-Access-Token": value}

@@ -3,15 +3,15 @@
 > 对应 `需求.md`：让本容器下的大肥鱼（主大肥鱼）与 harness 的会话（小肥鱼）通信；大肥鱼的记忆要长久化；
 > 大肥鱼要知道有哪些小肥鱼、能查阅它们的记忆、能报告状态、能和它们沟通、能通过通道派任务（间接使用 harness 的能力）。
 >
-> 日期：2026-11-25 · 状态：服务端与通道 MCP 双栈落地并实测；DSH 插件独立仓库落地、离线自检通过，**尚未装进 DSH 实机验证**
+> 初版 2026-11-25 · 2026-12-27 按 M2 修订。第 8 节给出权限和配置，第 10 节为早期验证记录。现阶段验收见[双栈开发计划](../../DEVELOPMENT_PLAN.md)。
 
 ## 1. 结论速览
 
 | 项 | 状态 |
 |---|---|
 | 通道 MCP server（项目对外唯一接口） | ✅ 双栈落地，两栈 `scripts/feiyu_channel_mcp.py` 各一份且逐字一致（按脚本所在栈自动判面板端口/server 名，2026-11-26） |
-| 通道服务 + REST + 大肥鱼侧 `harness_*` 工具 | ✅ 双栈落地，21 条单测/栈；真实 LLM 实测两轮对话通过 |
-| DSH 兼容插件 `dsh-feiyu-channel` | ✅ 独立仓库 `D:\code\Git_Local\dsh-feiyu-channel`，自检 13/13（含真实 MCP 端到端）；**未安装进 DSH** |
+| 服务、REST、MCP 和 QQ 工具 | M2 双栈同步。已验证接口角色隔离、临时 Redis 重启和并发回执 |
+| DSH 兼容插件 | 独立仓库维护。M2 本次未修改宿主，真实派发与通知待联调 |
 | 顺带修掉的存量重大缺陷 | ✅ tool-loop 路径不注入记忆（双栈），见 §7 |
 | QQ 人设是否需要更新 | ⚠️ 对照调研未完成（调研 agent 触发账户速率限制），只有初步观察，见 §9 |
 | 减 AI 味的 DSH 手法普查 | ✅ 完成，候选与优先级见 §9；**均未实施**，待拍板 |
@@ -46,10 +46,11 @@ POST <DSH 端口>/feiyu-channel/send ──► lib/route.js（验口令）──
 | 模块 | 文件 | 职责 |
 |---|---|---|
 | 通道服务 | `server/app/channel/service.py` | 会话登记、人设隔离、入站回合、派发、任务台账、小肥鱼记忆、状态报告 |
-| 通道 REST | `server/app/api/rest_channel.py` | 10 个端点，全部挂 `verify_token` |
-| 大肥鱼侧工具 | `server/app/tools/channel.py` | 5 个 `harness_*` 工具进 tool-loop（QQ 侧与通道侧都可见） |
+| 通道 REST | `server/app/api/rest_channel.py` | 10 个端点按管理、插件角色验证请求头 |
+| 授权与台账 | `server/app/channel/policy.py`、`ledger.py` | 权限与路由校验、并发更新、回执去重和超时核对 |
+| 大肥鱼侧工具 | `server/app/tools/channel.py` | 只为已授权的 QQ 对象展示与执行 5 个通道工具 |
 | 通道角色 | `server/app/persona/channel_default.py` | 通道独立角色的模板文案 + 克隆函数 |
-| 通道 MCP | `scripts/feiyu_channel_mcp.py` | 小肥鱼一侧 5 工具 + 调度一侧 4 工具 |
+| 通道 MCP | `scripts/feiyu_channel_mcp.py` | 每个进程只加载一种角色的工具，状态工具共用 |
 | 配置 | `core/config.py` §19 | `CHANNEL_*` 共 7 项 |
 
 对照需求逐条：
@@ -86,17 +87,17 @@ POST <DSH 端口>/feiyu-channel/send ──► lib/route.js（验口令）──
 `ctx.reply_sent` 预置 `True`、`qq_msg_id` 留空，分段连发 / 语音 / 自动配图三个插件据此全部跳过；返回前再剥掉整行的表情包 token。生成器必须耗尽——历史、评分、记忆编码都在最后一次 yield 之后。
 
 **只读默认 + 显式授权。**
-`harness_dispatch` 的 `allow_write` 默认 `false`。任务提示词写明「本次只读：不要修改文件、不要执行有副作用的命令，除非正文明确写了已授权写入」；只有传 `true` 才改写成「已授权写入」。
-这是提示词层面的约束，不是沙箱——DSH 是否提供按回合限制工具权限的接口没有核实到。
+QQ 侧只能派发只读任务。写派发同时要求管理端身份、`CHANNEL_ALLOW_WRITE=true` 和 JSON 布尔值 `allow_write=true`。字符串或数字不会自动转换。
+这些检查约束本项目发出的授权标记。DSH 如何限制文件操作和命令执行仍取决于宿主，任务提示词不能替代执行沙箱。
 
 **防递归。**
-通道回合里（对象是某只小肥鱼）禁止再调 `harness_send` / `harness_dispatch`，否则两个 AI 能互相转发停不下来。真实 LLM 实测里这条护栏确实被触发并正确拦下。
+通道对象不能使用任何 `harness_*` 工具。未授权对象拿不到工具定义，即使模型构造调用也会在读取数据前被拒绝。
 
 **DSH 端口每次启动会变。**
-插件启动后把自己的端口与路由口令经 MCP 上报（`feiyu_report_sessions` 的 `endpoint`），大肥鱼存 `mychat:channel:dsh`；`CHANNEL_DSH_ENDPOINT` 只是静态兜底。口令默认每次启动随机，不落盘。
+会话和路由分别核对最后上报时间。只接受带端口和临时回调口令的本机 HTTP 回环地址。旧静态配置不能代替心跳。临时回调信息随 Redis 键过期，Redis 数据和历史持久化文件均应保密。
 
 **任务台账与收尾幂等。**
-`mychat:channel:tasks` 记每个任务的状态与回话。同一个任务可能被两条路径收尾（小肥鱼带任务号回话 / 插件在回合结束时补报），`report_task_result` 对已完成任务直接返回；派发收尾前重读台账，不用本地副本覆盖等待期间已到的回话。
+任务按标识先占位。插件确认、模型回话与回执通过 Redis 的 WATCH / MULTI / EXEC 条件写入，避免并发覆盖。断连及服务重启后的核对规则见第 8.2 节。
 
 **同会话回合串行。**
 pipeline 对同一 oid 没有并发保护，通道侧自己加 per-oid 锁。
@@ -107,8 +108,8 @@ pipeline 对同一 oid 没有并发保护，通道侧自己加 per-oid 锁。
 |---|---|---|
 | `mychat:channel:sessions` | hash | session_id → `{title, workspace, first_seen, last_seen, last_reported, turns, alive}` |
 | `mychat:channel:peer_memory` | hash | session_id → `{text, ts}` |
-| `mychat:channel:tasks` | hash | task_id → `{session_id, text, allow_write, wait, status, result, reply, created_ts, done_ts, error}` |
-| `mychat:channel:dsh` | hash | `{base, token, reported_at}` |
+| `mychat:channel:tasks` | hash | 任务编号映射到会话、请求、状态、时间、回话及通知结果 |
+| `mychat:channel:dsh` | hash | 回环路由、临时回调口令、上报时间。设置与心跳期相同的 TTL |
 | 其余 | — | 伪 oid 下的聊天历史、四级记忆、心情、评分样本、人设绑定，走既有键规则 |
 
 清单里不再上报的会话只标 `alive=false`，记录保留——登记表就是大肥鱼「认识哪些小肥鱼」的长期记忆。
@@ -122,13 +123,13 @@ pipeline 对同一 oid 没有并发保护，通道侧自己加 per-oid 锁。
 | `feiyu_chat(session_id, text, session_title?, task_id?)` | 小肥鱼 | `POST /channel/message` → `{reply}` |
 | `feiyu_report_memory(session_id, text)` | 小肥鱼 | `POST /channel/memory` |
 | `feiyu_report_sessions(sessions_json, endpoint_base?, endpoint_token?)` | 插件 | `POST /channel/sessions` |
-| `feiyu_report_task_result(task_id, text, ok)` | 插件 | `POST /channel/task/{id}/result` |
+| `feiyu_report_task_result(task_id, text, ok, session_id?)` | 插件 | `POST /channel/task/{id}/result` |
 | `feiyu_status()` | 小肥鱼 | `GET /channel/status` |
 | `list_sessions()` / `read_session_memory(session_id)` | 调度 | `GET /channel/sessions`、`GET /channel/memory` |
-| `dispatch_task(session_id, text, allow_write, wait)` | 调度 | `POST /channel/dispatch` |
+| `dispatch_task(session_id, text, allow_write, wait, request_id?)` | 调度 | `POST /channel/dispatch` |
 | `task_status(task_id)` | 调度 | `GET /channel/task/{id}` |
 
-**大肥鱼 → 小肥鱼**：`POST <DSH 端口>/feiyu-channel/send`，请求头 `X-Channel-Token`，请求体 `{task_id, session_id, text, allow_write, wait}`。
+服务端向 `POST <DSH 端口>/feiyu-channel/send` 发送请求，使用 `X-Channel-Token` 请求头和 `{task_id, session_id, text, allow_write, wait, timeout}` 请求体。
 回包 `{status:'accepted'|'done'|'busy'|'not_found'|'error', ...}`；口令不对一律 403（DSH 的 webServer 不替插件做登录校验）。
 
 ## 7. 顺带修掉的存量重大缺陷：tool-loop 路径不注入记忆
@@ -147,13 +148,56 @@ pipeline 对同一 oid 没有并发保护，通道侧自己加 per-oid 锁。
 |---|---|---|
 | `CHANNEL_ENABLE` | `true` | 通道总开关；关掉后 REST 回 404，`harness_*` 不注册 |
 | `CHANNEL_PERSONA_TEMPLATE_ID` | `channel_template` | 通道角色模板卡 id |
-| `CHANNEL_DSH_ENDPOINT` | 空 | DSH 插件路由的静态兜底；正常不用配 |
+| `CHANNEL_DSH_ENDPOINT` | 空 | 兼容字段。不能替代动态心跳 |
+| `ACCESS_TOKEN` | 空 | 面板和管理接口令牌 |
+| `CHANNEL_TOKEN` | 空 | 独立插件上报令牌 |
+| `CHANNEL_ALLOWED_QQ` | 空 | QQ 通道工具白名单，逗号分隔，空则拒绝 |
+| `CHANNEL_ALLOW_WRITE` | false | 允许管理端显式请求写派发 |
+| `CHANNEL_HEARTBEAT_TTL` | 180 | 心跳有效秒数，应长于插件上报周期 |
+| `CHANNEL_TASK_TIMEOUT` | 1800 | 后台回执超时秒数 |
 | `CHANNEL_OWNER_QQ` | 空 | 填了之后，小肥鱼交活时把「它说 + 我回了」推给这个 QQ 号 |
 | `CHANNEL_DISPATCH_WAIT_DEFAULT` | `180` | `harness_send` 等回话的默认秒数 |
 | `CHANNEL_INBOUND_MAX_CHARS` | `2000` | 小肥鱼单条消息入站上限 |
 | `CHANNEL_PEER_MEMORY_MAX_CHARS` | `4000` | 小肥鱼记忆摘要上限 |
 
-插件配置见 `dsh-feiyu-channel/README.md`。
+插件配置见独立插件仓库的 README。
+
+### 8.1 角色与接入
+
+通道统一使用 `X-Access-Token` 请求头，拒绝通过 URL 传入令牌。下表省略路径前缀 `/api/v1/channel`。
+
+| 身份 | 配置或入口 | 权限 |
+| --- | --- | --- |
+| DSH 插件 | 默认运行 `scripts/feiyu_channel_mcp.py`，读取本栈 `CHANNEL_TOKEN` | 上报会话、消息、记忆、回执和查看状态。无权列举其他会话或派发 |
+| 面板管理 | 使用本栈 `ACCESS_TOKEN`。独立的调度 MCP 客户端显式设置 `CHANNEL_MCP_ADMIN=1` | 查询会话、记忆、任务、状态，派发任务。不能以插件身份上报 |
+| 授权 QQ 对象 | `CHANNEL_ALLOWED_QQ` 中的完整数字编号 | 通过五个 `harness_*` 工具查阅与只读派发。通道会话、群对象和名单外对象禁止访问 |
+| 回调路由 | 插件随心跳上报的临时口令 | 服务端向插件发送 `X-Channel-Token`，只连接本机回环地址和明确端口，禁用代理和重定向 |
+
+两种 MCP 角色都提供状态工具。不要给 DSH 插件进程开启管理模式。面板和插件两个令牌相同时，通道鉴权拒绝请求。旧版插件在回合结束回执中可只传任务号，必须通过插件认证。只要传了会话编号就必须与任务一致。模型的带任务号回话始终校验所属会话。插件令牌代表整个受信插件，无法独立证明插件内部某个会话的身份。
+
+### 8.2 任务核对
+
+1. 需要重试的客户端给 `POST /dispatch` 或 `dispatch_task` 传稳定的 `request_id`，长度 1～128，限英文字母、数字及 `_.:-`。相同标识和载荷直接取原记录，即使插件离线也不重发。相同标识配不同内容返回 409。未传时每次调用是独立请求。
+2. `queued` 表示已经落账。`running` 表示对方已受理。`busy`、`not_found`、`rejected` 表示这次派发未被接收。只有回执能确认 `done` 或 `failed`。插件返回 `error` 时保留错误供核对。
+3. 连接中断、响应不明确或等待超过期限，查询会看到 `unknown`。服务端根据持久化时间计算超时，不依赖常驻定时器。用 `GET /tasks?status=unknown` 和 `GET /task/{id}` 核对，允许迟到回执，禁止自动重派。
+4. 首个有效终态固定结果。Redis 事务只给胜出的回执一次通知资格。通知状态可为 `disabled`、`pending`、`sent` 或 `unknown`。进程在提交后中断可能留下 `pending`，此时先核对 QQ，重复回执不会补发。模型回话生成前认领 300 秒，失败释放，进程中断后可在租期结束后重试。
+5. 正式启动使用 `--require-redis`。演示模式回退内存库时通道关闭，避免重启丢失任务。旧的通道任务哈希继续可读，无需清空运行数据。
+
+### 8.3 本机轮换与恢复
+
+双栈的私有配置文件须已存在且处于 Git 忽略范围。令牌不要粘贴到命令行、聊天或提交记录。以下命令在仓库根目录使用 PowerShell 7.2 以上执行。预检只读，轮换和恢复需安排在两个面板服务均停止时。不要强杀 QQ 或 NapCat。
+
+```powershell
+& ./scripts/rotate-channel-credentials.ps1 -Action Check
+# $privateDir 指向仓库外、当前用户独占的备份目录
+& ./scripts/rotate-channel-credentials.ps1 -Action Rotate -BackupDirectory $privateDir
+# 仅当需要回滚时使用，$file 指向轮换时输出的 .dpapi 文件
+& ./scripts/rotate-channel-credentials.ps1 -Action Restore -BackupFile $file
+```
+
+工具先用 Windows 当前用户 DPAPI 加密备份并核对，再替换两栈配置和已识别的本地 MCP 令牌覆盖。恢复要求原机器、原用户及相同项目目录，检测到其他配置变化会拒绝覆盖。恢复旧凭据可能使已泄露的历史值重新生效。只在必要时回滚，随后重新轮换。
+
+启动时先确认各栈 Redis，再启动后端并重新加载 MCP 客户端。面板用各栈新的 `ACCESS_TOKEN` 登录。验证旧值和跨栈值被拒绝，再看 `GET /status` 的心跳及会话计数。客户端的显式环境变量会覆盖文件配置，排错时先核对是否存在覆盖，不输出变量值。
 
 ## 9. 人设与「减 AI 味」
 
@@ -185,7 +229,7 @@ pipeline 对同一 oid 没有并发保护，通道侧自己加 per-oid 锁。
 
 另：dsh-feiyu-mood 已被卸载，盘上只剩孤儿状态文件；桌宠当前是隐藏状态；speak-up 没有配置目标会话，等于未启用。这几项不影响上面的手法提取，但说明它们在本机当前都没在跑。
 
-## 10. 验证记录
+## 10. 初版验证记录（M2 之前）
 
 **已实测**
 
@@ -209,11 +253,11 @@ pipeline 对同一 oid 没有并发保护，通道侧自己加 per-oid 锁。
 ## 11. 已知限制
 
 - 「默认只读」是提示词约束，不是沙箱。
-- 会话得活着才能派；没活着时插件会试 `sessionController.prompt` 唤起，该接口在进程内直接调用的行为未核实，不行则如实回 `not_found`。
+- 仅向近期上报且在线的目标派发。离线会话仍保留历史记录。
 - `harness_send` 会占住大肥鱼一轮（默认最多 180 秒）。只是派活请用 `harness_dispatch`。
 - 小肥鱼的记忆靠它自己报备（`feiyu_report_memory`），大肥鱼不直接读 DSH 的记忆库。报备得勤不勤取决于 DSH 侧的模型。
-- 工具注册表是进程级的，`harness_*` 对 QQ 侧同样可见——这是有意的（在 QQ 上也能让大肥鱼派活）。
-- server 监听 `0.0.0.0`，通道端点会跑完整对话回合，令牌不能省；面板令牌在仓库里另有几处明文（启动脚本、旧 MCP 脚本、文档），是既有问题，这次没有处理。
+- 本次未调整仓库外的 DSH 插件。实际插件上报间隔须小于服务端心跳有效期。
+- 历史提交含旧版配置示例。面板和上报凭据需每栈独立，禁止把当前值写进仓库、任务说明或日志。
 
 ## 12. 可扩展方向
 
@@ -228,4 +272,4 @@ pipeline 对同一 oid 没有并发保护，通道侧自己加 per-oid 锁。
 
 插件安装见 `D:\code\Git_Local\dsh-feiyu-channel\README.md`（打包 → 退出 DSH → `dsh plugin add` → 登记 bundles → 在 profile 的 `cordis.patch.yml` 里覆盖 `python` / `mcpScript` → 启动）。
 
-装好后的验证顺序：插件日志出现「已加载」与「会话清单已上报」→ 在 DSH 会话里让它「找主大肥鱼打个招呼」→ 在 QQ 上让大肥鱼「看看有哪些小肥鱼」「派个活给某某」→ 用 `harness_task_status` 查进度。
+验证时先检查上报与状态，再使用专用会话测试来话和只读任务。需要从 QQ 侧操作时先配置明确授权的测试对象，最后核对任务台账与回执。

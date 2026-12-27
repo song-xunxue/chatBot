@@ -12,9 +12,9 @@
 ## 运行
 
 - 一键启动（幂等）：`powershell -File Vdafeiyu\scripts\start-dafeiyu.ps1`（redis→server→NapCat 顺序内部保证）
-- 后端：`server/scripts/local_dev.py --port 8081 --token 114507xX --no-seed`
+- 后端：`server/scripts/local_dev.py --port 8081 --require-redis --no-seed`
 - Python：`C:\Users\26904\anaconda3\envs\mychat\python.exe`（conda 不在 PATH，必须完整路径）
-- Redis：6380（独立实例，数据文件在 `Vdafeiyu\.data\redis`；**必须先于后端启动**，否则整进程退 FAKEREDIS 丢数据）
+- Redis：6380（独立实例，数据文件在 `Vdafeiyu\.data\redis`；**必须先于后端启动**，不可达时正式启动器会停止后端启动）
 - NapCat：独立目录 `C:\Users\26904\.dsh\napcat-dafeiyu`，掉线看护=计划任务 `NapCat-Watchdog`（跑 `.dsh\runtime\napcat-keepalive.ps1`，精确匹配版）
 - 模型：云端 DeepSeek（`.env` 里 `CHAT_PROVIDER=deepseek`）
 

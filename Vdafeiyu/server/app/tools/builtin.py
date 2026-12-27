@@ -153,7 +153,7 @@ def register_builtin_tools(registry: ToolRegistry, *, web_search_enable: bool = 
     if settings.sing_enable:
         from tools.generative import SingTool
         registry.register(SingTool())
-    # 通道工具(2026-11-25 大肥鱼↔DSH:认识小肥鱼/翻记忆/问话/派活/查进度;进程级注册,QQ 与通道两侧可见)
+    # 通道工具(2026-11-25 大肥鱼↔DSH:认识小肥鱼/翻记忆/问话/派活/查进度;进程级注册,按授权对象展示及执行)
     if settings.channel_enable:
         from tools.channel import (HarnessDispatch, HarnessListSessions, HarnessReadMemory,
                                    HarnessSend, HarnessTaskStatus)

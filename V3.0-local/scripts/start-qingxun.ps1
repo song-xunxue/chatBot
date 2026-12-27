@@ -71,7 +71,7 @@ Write-SvcLog $LogPath 'ollama' $(if ($LASTEXITCODE -eq 0) { 'Ollama 11434 就绪
 if (Test-SvcPort 8091) {
     Write-SvcLog $LogPath 'server' '8091 已在监听，跳过'
 } else {
-    $line = '"{0}" --port 8091 --token 114507xX' -f $ServerPy
+    $line = '"{0}" --port 8091 --require-redis' -f $ServerPy
     $pid2 = Start-Svc -Exe $Python -ArgumentLine $line -WorkDir $ServerWd -Utf8Stdio `
         -OutLog (Join-Path $Root 'V3.0-local\logs\server.out.log') -ErrLog (Join-Path $Root 'V3.0-local\logs\server.err.log')
     Write-SvcLog $LogPath 'server' "启动 server PID=$pid2"

@@ -24,6 +24,13 @@ REST(api/rest_channel.py)、大肥鱼侧工具(tools/channel.py)、通道 MCP(sc
 2026-11-25
 变更说明：
   1. 新建:会话登记/人设隔离/入站回合/派发/任务台账/小肥鱼记忆/状态报告
+
+2026-11-26
+变更说明：
+  1. 派发请求带上 timeout(同步等待的秒数):DSH 侧 followup 只入队不等回合跑完,
+     插件要自己盯到回合收尾,得知道本侧还能等多久
+
+2026-12-27 M2 增加心跳过期、会话校验、任务原子更新和回执去重。
 """
 import asyncio
 import hashlib
@@ -34,6 +41,10 @@ import time
 import uuid
 
 import httpx
+from redis.exceptions import WatchError
+
+from channel import ledger, policy
+from channel.policy import ChannelError
 
 from core.config import settings
 
@@ -41,17 +52,13 @@ logger = logging.getLogger(__name__)
 
 _K_SESSIONS = "mychat:channel:sessions"
 _K_PEER_MEM = "mychat:channel:peer_memory"
-_K_TASKS = "mychat:channel:tasks"
+_K_TASKS = ledger.TASKS
 _K_DSH = "mychat:channel:dsh"
 OID_PREFIX = "dsh-"
 _SID_MAX = 200
 _START_TS = time.time()
 _sticker_line = re.compile(r"^[ \t]*\[表情包[:：][^\]]{1,40}\][ \t]*\r?\n?", re.M)
 _locks: dict[str, asyncio.Lock] = {}
-
-
-class ChannelError(Exception):
-    """通道业务错误(入参不合法/对端不在线等);REST 层转 4xx,工具层转提示文本"""
 
 
 def _now() -> int:
@@ -80,7 +87,9 @@ def is_channel_oid(oid: str) -> bool:
 
 
 def _check_sid(session_id: str) -> str:
-    sid = (session_id or "").strip()
+    if not isinstance(session_id, str):
+        raise ChannelError("session_id 必须为字符串")
+    sid = session_id.strip()
     if not sid or len(sid) > _SID_MAX:
         raise ChannelError("session_id 不能为空且不超过 200 字符")
     return sid
@@ -90,70 +99,80 @@ def _check_sid(session_id: str) -> str:
 
 async def touch_session(redis, sid: str, *, title: str = "", workspace: str = "",
                         inc_turn: bool = False) -> dict:
-    """登记/更新一个会话(保留首次来话时间与累计轮数);返回最新 meta"""
-    meta = _loads(await redis.hget(_K_SESSIONS, sid), {})
-    if not meta:
-        meta = {"first_seen": _now(), "turns": 0}
-    if title:
-        meta["title"] = title.strip()[:60]
-    if workspace:
-        meta["workspace"] = workspace.strip()[:200]
-    meta["last_seen"] = _now()
-    if inc_turn:
-        meta["turns"] = int(meta.get("turns", 0)) + 1
-    await redis.hset(_K_SESSIONS, sid, _dumps(meta))
+    """聊天可更新轮次与来话时间，不能代替插件心跳。"""
+    now = _now()
+
+    def update(meta):
+        meta.setdefault("first_seen", now)
+        meta.setdefault("turns", 0)
+        if title:
+            meta["title"] = title.strip()[:60]
+        if workspace:
+            meta["workspace"] = workspace.strip()[:200]
+        meta["last_seen"] = now
+        if inc_turn:
+            meta["turns"] += 1
+        return True
+
+    meta, _ = await ledger.change(redis, _K_SESSIONS, sid, update)
     return meta
 
 
 async def register_sessions(redis, sessions, endpoint: dict | None = None) -> int:
-    """DSH 插件上报会话清单(+自身路由地址)。清单里没有的会话只标 alive=False,不删——
-    登记表就是大肥鱼「认识哪些小肥鱼」的长期记忆"""
-    now = _now()
-    reported: set[str] = set()
-    for s in sessions or []:
-        if not isinstance(s, dict):
+    """整份校验后原子更新会话清单与路由，避免上报覆盖并发聊天轮次。"""
+    if not isinstance(sessions, list):
+        raise ChannelError("sessions 须为数组")
+    ep = policy.route(endpoint) if endpoint is not None else None
+    updates = {}
+    for s in sessions:
+        if not isinstance(s, dict) or not s.get("id"):
             continue
-        try:
-            sid = _check_sid(str(s.get("id", "")))
-        except ChannelError:
-            continue
-        meta = _loads(await redis.hget(_K_SESSIONS, sid), {})
-        if not meta:
-            meta = {"first_seen": now, "turns": 0}
-        if s.get("title"):
-            meta["title"] = str(s["title"]).strip()[:60]
-        if s.get("workspace"):
-            meta["workspace"] = str(s["workspace"]).strip()[:200]
-        if "alive" in s:
-            meta["alive"] = bool(s.get("alive"))
-        meta["last_seen"] = max(int(meta.get("last_seen", 0)), now)
-        meta["last_reported"] = now
-        await redis.hset(_K_SESSIONS, sid, _dumps(meta))
-        reported.add(sid)
-    for sid, raw in (await redis.hgetall(_K_SESSIONS)).items():
-        if sid in reported:
-            continue
-        meta = _loads(raw, {})
-        if meta.setdefault("alive", None) is not None:
-            meta["alive"] = False          # 本轮清单没报它:按「不在线」处理,记录保留
-            await redis.hset(_K_SESSIONS, sid, _dumps(meta))
-    if endpoint and endpoint.get("base"):
-        await redis.hset(_K_DSH, mapping={
-            "base": str(endpoint["base"]).rstrip("/")[:120],
-            "token": str(endpoint.get("token", ""))[:200],
-            "reported_at": now,
-        })
-    return len(reported)
+        sid = _check_sid(s["id"])
+        patch = {"alive": policy.check_bool(s.get("alive", True), "alive")}
+        for field, limit in (("title", 60), ("workspace", 200)):
+            if s.get(field):
+                patch[field] = str(s[field]).strip()[:limit]
+        updates[sid] = patch
+    for attempt in range(12):
+        async with redis.pipeline(transaction=True) as pipe:
+            try:
+                await pipe.watch(_K_SESSIONS)
+                old = await pipe.hgetall(_K_SESSIONS)
+                now = _now()
+                changes = {}
+                for sid in dict.fromkeys([*updates, *old]):
+                    meta = ledger.decode(old.get(sid)) or {"first_seen": now, "turns": 0}
+                    if sid in updates:
+                        meta.update(updates[sid], last_seen=now, last_reported=now)
+                    elif meta.get("alive"):
+                        meta["alive"] = False
+                    else:
+                        continue
+                    changes[sid] = _dumps(meta)
+                pipe.multi()
+                if changes:
+                    pipe.hset(_K_SESSIONS, mapping=changes)
+                if ep:
+                    pipe.hset(_K_DSH, mapping={**ep, "reported_at": now})
+                    pipe.expire(_K_DSH, settings.channel_heartbeat_ttl)
+                await pipe.execute()
+                return len(updates)
+            except WatchError:
+                pass
+        await asyncio.sleep(min(0.001 * 2 ** attempt, 0.05))
+    raise ChannelError("会话清单正在更新，请稍后重试", 409)
+
+
+def _online(meta: dict) -> bool:
+    return meta.get("alive") is True and policy.fresh(_now(), meta.get("last_reported"))
 
 
 async def list_sessions(redis) -> list[dict]:
-    """已知会话列表(按最近来话倒序);每条附伪 oid 供面板/排查"""
+    """已知会话保留历史。路由与会话各自按最后一次上报时间检查。"""
     out = []
     for sid, raw in (await redis.hgetall(_K_SESSIONS)).items():
         meta = _loads(raw, {})
-        meta["id"] = sid
-        meta["oid"] = session_oid(sid)
-        out.append(meta)
+        out.append(dict(meta, id=sid, oid=session_oid(sid), alive=_online(meta)))
     out.sort(key=lambda m: int(m.get("last_seen", 0)), reverse=True)
     return out
 
@@ -226,25 +245,31 @@ async def get_peer_memory(redis, sid: str) -> dict:
 
 
 async def get_task(redis, task_id: str) -> dict | None:
-    v = _loads(await redis.hget(_K_TASKS, (task_id or "").strip()), {})
-    return v or None
+    rec = ledger.decode(await redis.hget(_K_TASKS, (task_id or "").strip()))
+    return ledger.view(rec, _now()) if rec else None
+
+
+async def _tasks(redis) -> list[dict]:
+    now = _now()
+    return [ledger.view(dict(_loads(raw, {}), id=tid), now)
+            for tid, raw in (await redis.hgetall(_K_TASKS)).items()]
 
 
 async def list_tasks(redis, status: str = "", limit: int = 30) -> list[dict]:
-    out = [dict(_loads(raw, {}), id=tid) for tid, raw in (await redis.hgetall(_K_TASKS)).items()]
-    if status:
-        out = [t for t in out if t.get("status") == status]
+    out = [rec for rec in await _tasks(redis) if not status or rec.get("status") == status]
     out.sort(key=lambda t: int(t.get("created_ts", 0)), reverse=True)
-    return out[: max(1, min(int(limit), 200))]
+    return out[:max(1, min(int(limit), 200))]
 
 
 async def get_dsh_endpoint(redis) -> dict:
-    """DSH 插件路由地址:优先插件上报,退回配置的静态兜底(令牌只认上报值)"""
+    """旧版无过期时间的路由也要核对时间和地址，静态地址不代表在线。"""
     raw = await redis.hgetall(_K_DSH)
-    ep = {"base": str(raw.get("base", "")), "token": str(raw.get("token", ""))}
-    if not ep["base"] and settings.channel_dsh_endpoint:
-        ep = {"base": settings.channel_dsh_endpoint.rstrip("/"), "token": ""}
-    return ep if ep["base"] else {}
+    if not policy.fresh(_now(), raw.get("reported_at")):
+        return {}
+    try:
+        return policy.route(raw)
+    except ChannelError:
+        return {}
 
 
 def _clean_reply(text: str) -> str:
@@ -280,118 +305,160 @@ async def handle_inbound(redis, session_id: str, text: str, *, title: str = "",
     """小肥鱼发来一句话 → 大肥鱼跑完整一轮(记忆/心情/评分等副作用照常落库)→ 返回回复文本。
     task_id 非空表示这是对某次派发的回话:回完顺手把任务标记完成并(可选)推送 QQ 主人。"""
     sid = _check_sid(session_id)
-    text = (text or "").strip()[: settings.channel_inbound_max_chars]
-    if not text:
-        raise ChannelError("text 为空")
+    text = _text(text)
+    if not isinstance(task_id, str):
+        raise ChannelError("task_id 必须为字符串")
+    tid = task_id.strip()
+    if task_id and not tid:
+        raise ChannelError("任务号不能为空白")
     oid = session_oid(sid)
-    lock = _locks.setdefault(oid, asyncio.Lock())
-    async with lock:                                  # 同一会话回合串行
-        meta = await touch_session(redis, sid, title=title, workspace=workspace, inc_turn=True)
-        pid = await ensure_persona(redis, oid, str(meta.get("title", "")))
-        from persona import store as persona_store
-        from persona.renderer import render_system_prompt
-        from pipeline.context import MessageContext
-        from pipeline.runner import run_stream
-        card = await persona_store.get_persona(redis, pid)
-        ctx = MessageContext(object_id=oid, user_text=text, persona_id=pid, created_ts=_now())
-        # 预置 system prompt:通道角色 + 通道备忘(persona_inject 见 system_prompt 非空则不覆盖;
-        # 记忆块/心情提示/输出契约仍由 pipeline 各阶段追加)
-        ctx.system_prompt = (render_system_prompt(card, card.dynamic_state)
-                             + "\n\n" + await _channel_memo(redis, sid, kind=kind, task_id=task_id))
-        ctx.reply_sent = True                         # 只回文本:发送类插件全部据此跳过
+    async with _locks.setdefault(oid, asyncio.Lock()):
+        nonce = uuid.uuid4().hex
+        if tid:
+            rec, claimed = await ledger.claim(redis, tid, sid, nonce, _now())
+            if not claimed:
+                return {"session_id": sid, "oid": oid, "reply": rec.get("reply", ""),
+                        "turns": rec.get("turns", 0), "task_id": tid, "status": rec["status"], "replayed": True}
         try:
-            async for _tok in run_stream(ctx):         # 生成器必须耗尽:历史/评分/记忆编码在末尾
-                pass
-        except Exception as e:
-            logger.exception("通道回合失败 sid=%s", sid)
-            raise ChannelError(f"大肥鱼这一轮没跑起来:{e}") from e
-        reply = _clean_reply(ctx.reply_text) or "……(我这边没想好说什么)"
-    if task_id:
-        await report_task_result(redis, task_id, text, session_id=sid, reply=reply)
+            result = await _run_turn(redis, sid, oid, text, title, workspace, tid, kind)
+            if tid:
+                await report_task_result(redis, tid, text, session_id=sid, reply=result["reply"],
+                                         nonce=nonce, turns=result["turns"])
+            return result
+        except (Exception, asyncio.CancelledError):
+            if tid:
+                await ledger.release(redis, tid, nonce)
+            raise
+
+
+def _text(text: str) -> str:
+    if not isinstance(text, str) or not text.strip():
+        raise ChannelError("text 为空")
+    return text.strip()[:settings.channel_inbound_max_chars]
+
+
+async def _run_turn(redis, sid: str, oid: str, text: str, title: str, workspace: str, task_id: str, kind: str) -> dict:
+    meta = await touch_session(redis, sid, title=title, workspace=workspace, inc_turn=True)
+    pid = await ensure_persona(redis, oid, str(meta.get("title", "")))
+    from persona import store as persona_store
+    from persona.renderer import render_system_prompt
+    from pipeline.context import MessageContext
+    from pipeline.runner import run_stream
+    card = await persona_store.get_persona(redis, pid)
+    ctx = MessageContext(object_id=oid, user_text=text, persona_id=pid, created_ts=_now())
+    # 预置 system prompt:通道角色 + 通道备忘(persona_inject 见 system_prompt 非空则不覆盖;
+    # 记忆块/心情提示/输出契约仍由 pipeline 各阶段追加)
+    ctx.system_prompt = (render_system_prompt(card, card.dynamic_state)
+                         + "\n\n" + await _channel_memo(redis, sid, kind=kind, task_id=task_id))
+    ctx.reply_sent = True                         # 只回文本:发送类插件全部据此跳过
+    try:
+        async for _tok in run_stream(ctx):         # 生成器必须耗尽:历史/评分/记忆编码在末尾
+            pass
+    except Exception as e:
+        logger.exception("通道回合失败 sid=%s", sid)
+        raise ChannelError("通道回合未完成", 503) from e
+    reply = _clean_reply(ctx.reply_text) or "……(我这边没想好说什么)"
     return {"session_id": sid, "oid": oid, "reply": reply, "turns": meta.get("turns", 0),
             "task_id": task_id}
 
 
 # ================ 派发(大肥鱼 → 小肥鱼) ================
 
+def _acknowledgement(data: dict) -> tuple[str, str]:
+    if not isinstance(data, dict):
+        return "unknown", "插件响应格式异常，请核对"
+    status = data.get("status")
+    if status in ("accepted", "done", "running"):
+        # DSH 回合结束不等同于任务成功。只由带任务号的回话或结果回执确认终态。
+        return "running", ""
+    if status in ("busy", "not_found", "rejected", "error"):
+        return status, str(data.get("error", ""))[:300]
+    return "unknown", "未获得明确的派发确认，请核对"
+
+
 async def dispatch(redis, session_id: str, text: str, *, allow_write: bool = False,
-                   wait: bool = False, timeout: int = 0) -> dict:
-    """给某个小肥鱼递一句话/派个任务:POST 到 DSH 插件路由,由插件 followup 进目标会话。
-    wait=False 立即返回(后台跑,完成后小肥鱼用 feiyu_chat 带任务号回话);
-    wait=True 等对方这一轮跑完再返回(回话内容在任务台账 result 里)。"""
+                   wait: bool = False, timeout: int = 0, request_id: str = "") -> dict:
+    """先落账，再请求插件。显式 request_id 可用于安全重试，返回相同任务而不重复派发。"""
+    policy.check_dispatch(allow_write, wait, timeout)
     sid = _check_sid(session_id)
-    text = (text or "").strip()[: settings.channel_inbound_max_chars]
-    if not text:
-        raise ChannelError("text 为空")
+    text = _text(text)
+    if not isinstance(request_id, str) or (request_id and not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", request_id)):
+        raise ChannelError("request_id 格式不正确")
+    task_id = "t" + (uuid.uuid5(uuid.NAMESPACE_URL, "mychat:dispatch:" + request_id).hex
+                     if request_id else uuid.uuid4().hex)
+    seconds = (timeout or settings.channel_dispatch_wait_default) if wait else 0
+    limit = seconds + 30 if wait else 20
+    now = _now()
+    rec = {"id": task_id, "session_id": sid, "text": text, "allow_write": allow_write,
+           "wait": wait, "timeout": seconds, "status": "queued", "result": "", "reply": "",
+           "created_ts": now, "deadline_ts": now + limit * 1000, "done_ts": 0, "error": ""}
+    if request_id:
+        existing = await get_task(redis, task_id)
+        if existing:
+            ledger.check_request(existing, rec)
+            return existing
     ep = await get_dsh_endpoint(redis)
     if not ep:
-        raise ChannelError("DSH 插件不在线(没收到它的路由地址):确认 DSH 已启动并启用了通道插件")
-    await touch_session(redis, sid)
-    task_id = "t" + uuid.uuid4().hex[:10]
-    rec = {"id": task_id, "session_id": sid, "text": text, "allow_write": bool(allow_write),
-           "wait": bool(wait), "status": "queued", "result": "", "reply": "",
-           "created_ts": _now(), "done_ts": 0, "error": ""}
-    await redis.hset(_K_TASKS, task_id, _dumps(rec))
-    headers = {"X-Channel-Token": ep.get("token", "")}
+        raise ChannelError("DSH 插件不在线，请检查最近一次路由上报", 503)
+    if not _online(_loads(await redis.hget(_K_SESSIONS, sid), {})):
+        raise ChannelError("目标会话不在线，请刷新会话清单", 503)
+    stored, created = await ledger.reserve(redis, rec)
+    if not created:
+        return ledger.view(stored, _now())
+    headers = {"X-Channel-Token": ep["token"]}
     body = {"task_id": task_id, "session_id": sid, "text": text,
-            "allow_write": bool(allow_write), "wait": bool(wait)}
-    limit = (timeout or settings.channel_dispatch_wait_default) + 30 if wait else 20
+            "allow_write": allow_write, "wait": wait, "timeout": seconds}
     try:
-        # 回环直连:不读系统代理(Windows 系统代理会把 127.0.0.1 也劫走)
-        async with httpx.AsyncClient(timeout=limit, trust_env=False) as client:
+        # 限定本机直连，不读取系统代理，不跟随重定向。同步等待时告知插件等待上限。
+        async with httpx.AsyncClient(timeout=limit, trust_env=False, follow_redirects=False) as client:
             r = await client.post(f"{ep['base']}/feiyu-channel/send", json=body, headers=headers)
-            data = r.json() if r.status_code == 200 else {"status": "error",
-                                                          "error": f"HTTP {r.status_code}"}
-    except Exception as e:
-        data = {"status": "error", "error": str(e)[:300]}
-    st = str(data.get("status", "error"))
-    # 回填前重读台账:同步等待期间小肥鱼可能已经回话(回合内 feiyu_chat → report_task_result 已收尾),
-    # 派发时的本地副本不能覆盖它
-    cur = await get_task(redis, task_id) or rec
-    if cur.get("status") not in ("done", "failed"):
-        if st in ("done", "accepted"):
-            cur["status"] = "running"
-        else:
-            cur["status"] = st                      # busy / not_found / error
-            cur["error"] = str(data.get("error", ""))[:300]
-    await redis.hset(_K_TASKS, task_id, _dumps(cur))
-    logger.info("通道派发 task=%s sid=%s wait=%s → %s", task_id, sid, wait, st)
+            if r.status_code == 200:
+                state, error = _acknowledgement(r.json())
+            elif r.status_code in (400, 401, 403, 404, 422):
+                state, error = "rejected", f"HTTP {r.status_code}"
+            else:
+                state, error = "unknown", f"HTTP {r.status_code}，请核对"
+    except (httpx.HTTPError, OSError, ValueError):
+        state, error = "unknown", "连接中断或响应异常，送达状态待核对"
+    except Exception as exc:
+        state, error = "unknown", f"派发异常({type(exc).__name__})，请核对"
+    cur = await ledger.acknowledge(redis, task_id, state, error.replace(ep["token"], "***"), _now())
+    logger.info("通道派发 task=%s wait=%s 状态=%s", task_id, wait, cur["status"])
     return cur
 
 
 async def report_task_result(redis, task_id: str, text: str, *, ok: bool = True,
-                             session_id: str = "", reply: str = "") -> dict | None:
-    """任务回话落账:小肥鱼带任务号回话 / 插件上报回合结束时调用;收尾后(可选)推送 QQ 主人"""
-    rec = await get_task(redis, task_id)
-    if not rec:
-        return None
-    if rec.get("status") == "done":
-        return rec            # 幂等:小肥鱼回话已收尾的任务,插件「回合结束」上报不再重复落账/推送
-    if not rec.get("result"):
-        rec["result"] = (text or "").strip()[: settings.channel_inbound_max_chars]
-    if reply and not rec.get("reply"):
-        rec["reply"] = reply[: settings.channel_inbound_max_chars]
-    rec["status"] = "done" if ok else "failed"
-    rec["done_ts"] = _now()
-    if session_id:
-        rec["session_id"] = session_id
-    await redis.hset(_K_TASKS, task_id, _dumps(rec))
-    if settings.channel_owner_qq.strip().isdigit():
-        await _notify_owner(redis, rec)
-    return rec
+                             session_id: str = "", reply: str = "", nonce: str = "", turns: int = 0) -> dict | None:
+    """只有成功提交终态的调用方能尝试通知。投递失败或不确定时保留台账，禁止重放补发。"""
+    policy.check_bool(ok, "ok")
+    tid = task_id.strip()
+    limit = settings.channel_inbound_max_chars
+    if not isinstance(text, str) or not isinstance(session_id, str):
+        raise ChannelError("回执字段须为字符串")
+    sid = _check_sid(session_id) if session_id else ""
+    notify = settings.channel_owner_qq.strip().isdigit()
+    rec, won = await ledger.finish(redis, tid, sid, ok, text.strip()[:limit], reply[:limit], _now(),
+                                   notify, nonce, turns)
+    if won and notify:
+        sent = await _notify_owner(redis, rec)
+        rec = await ledger.note_notification(redis, tid, "sent" if sent else "unknown")
+    return ledger.view(rec, _now()) if rec else None
 
 
-async def _notify_owner(redis, rec: dict) -> None:
+async def _notify_owner(redis, rec: dict) -> bool:
     """任务完成后把「小肥鱼交的活 + 我的回复」推给 QQ 主人(软失败:QQ 不在线只记日志)"""
     try:
         from takeover import service as takeover_svc
         sessions = {s["id"]: s for s in await list_sessions(redis)}
         name = sessions.get(rec.get("session_id", ""), {}).get("title", "小肥鱼") or "小肥鱼"
-        msg = (f"[小肥鱼「{name}」交活了 · 任务 {rec.get('id')}]\n"
+        label = "已完成" if rec["status"] == "done" else "执行失败"
+        msg = (f"[小肥鱼「{name}」{label} · 任务 {rec.get('id')}]\n"
                f"它说:{rec.get('result', '')[:300]}\n\n我回了:{rec.get('reply', '')[:300]}")
-        await takeover_svc.send_proactive(redis, settings.channel_owner_qq.strip(), msg, use_tts=False)
+        result = await takeover_svc.send_proactive(redis, settings.channel_owner_qq.strip(), msg, use_tts=False)
+        return bool(result and result.get("delivered") is True)
     except Exception as e:
-        logger.warning("通道任务结果推送 QQ 失败(不影响台账): %s", e)
+        logger.warning("通道任务通知未确认: %s", type(e).__name__)
+        return False
 
 
 # ================ 状态报告 ================
@@ -399,7 +466,7 @@ async def _notify_owner(redis, rec: dict) -> None:
 async def status(redis) -> dict:
     """大肥鱼向小肥鱼/面板报告自身状态:运行时长、认识几个小肥鱼、任务进展、通道健康"""
     sessions = await list_sessions(redis)
-    tasks = await list_tasks(redis, limit=200)
+    tasks = await _tasks(redis)
     by_status: dict[str, int] = {}
     for t in tasks:
         by_status[str(t.get("status", "?"))] = by_status.get(str(t.get("status", "?")), 0) + 1
@@ -414,6 +481,6 @@ async def status(redis) -> dict:
         "tasks": by_status,
         "dsh_plugin_online": bool(ep),
         "dsh_plugin_reported_sec_ago": (max(0, (_now() - int(raw.get("reported_at", 0) or 0)) // 1000)
-                                        if raw.get("reported_at") else None),
+                                        if str(raw.get("reported_at", "")).isdigit() else None),
         "owner_notify": bool(settings.channel_owner_qq.strip().isdigit()),
     }

@@ -4,7 +4,7 @@ M7 面板本地验收启动器(本地开发/演示用工具,不入镜像仅本�
 + 静态托管 dashboard/dist,uvicorn 单端口 :8000 跑通前后端(同源),便于本地验收。
 无 Redis/Docker/.env 时用此脚本单端口跑通面板;凭证均为假值,不发真请求。
 启动:cd V2.0/server && mychat/python.exe scripts/panel_dev.py
-访问:http://localhost:8000   登录 token:dev-token   示例 object_id:demo
+访问:http://localhost:8000   登录令牌取本栈 .env   示例 object_id:demo
 
 日期: 2026-06-30
 
@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 # 假 QQ 凭证(避免无 secret 时 init_client 派生失败;不发真请求)+ 面板 token
 os.environ.setdefault("APPID", "1000000000")
 os.environ.setdefault("QQ_APP_SECRET", "panel-dev-secret-1234567890abcdef")
-os.environ.setdefault("ACCESS_TOKEN", "dev-token")
+os.environ["CHANNEL_ENABLE"] = "false"  # 演示面板不连接通道
 
 import fakeredis
 import storage.redis_client as redis_client
@@ -84,5 +84,5 @@ asyncio.run(_seed())
 import uvicorn
 from main import app
 print("[panel_dev] 启动 http://127.0.0.1:8000 (fakeredis + 静态托管 dist,同源)")
-print("[panel_dev] 登录 token=dev-token,示例 object_id=demo")
-uvicorn.run(app, host="127.0.0.1", port=8000)
+print("[panel_dev] 登录令牌取本栈 .env,示例 object_id=demo")
+uvicorn.run(app, host="127.0.0.1", port=8000, access_log=False)

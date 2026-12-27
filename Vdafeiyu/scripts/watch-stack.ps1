@@ -33,7 +33,7 @@ if (-not (Test-SvcPort 8081)) {
         Write-SvcLog $Log 'server' 'redis 未 PING 通,本轮跳过服务拉起(下轮重试)'
         exit 0
     }
-    $line = '"{0}" --port 8081 --token 114507xX --no-seed' -f $ServerPy
+    $line = '"{0}" --port 8081 --require-redis --no-seed' -f $ServerPy
     $svcPid = Start-Svc -Exe $Python -ArgumentLine $line -WorkDir $ServerWd -Utf8Stdio `
         -OutLog (Join-Path $Root 'Vdafeiyu\logs\server.out.log') -ErrLog (Join-Path $Root 'Vdafeiyu\logs\server.err.log')
     Write-SvcLog $Log 'server' ("8081 不在监听,redis 就绪后拉起 PID={0}" -f $svcPid)

@@ -38,6 +38,8 @@ v2 新增工具(2026-11-24 能力工具化第二批配套,转发 rest_media/rest
   1. 双栈同步:两份副本改为逐字一致——按脚本所在位置自动判栈(面板端口/server 名,见
      stack_env.py),V3.0-local 栈侧副本由仓库根 scripts/ 移入 V3.0-local/scripts/;
      默认令牌不再写死字面量,改为读所在栈 .env 的 ACCESS_TOKEN
+
+2026-12-27 M2 请求时读取本栈令牌，禁用系统代理。
 """
 import os
 
@@ -48,17 +50,20 @@ from stack_env import read_env, resolve_stack
 
 _STACK = resolve_stack()   # 按本文件所在栈目录判栈(面板端口/后缀/.env 路径)
 PANEL = os.environ.get("PANEL_BASE", f"http://127.0.0.1:{_STACK['panel_port']}")   # 默认本栈面板,环境变量可覆盖
-TOKEN = os.environ.get("PANEL_TOKEN") or read_env(_STACK["env_file"], "ACCESS_TOKEN")
 mcp = FastMCP(f"chatbot-{_STACK['suffix']}")   # server 名分栈:两个栈同时接入不冲突
 
 
 def _headers() -> dict:
-    return {"X-Access-Token": TOKEN}
+    # 每次请求重新读取，避免常驻 MCP 进程持有轮换前的令牌。
+    token = os.environ.get("PANEL_TOKEN") or read_env(_STACK["env_file"], "ACCESS_TOKEN")
+    if not token:
+        raise RuntimeError("本栈面板令牌未配置")
+    return {"X-Access-Token": token}
 
 
 def _forward(method: str, path: str, *, params=None, json=None, timeout: float = 30) -> str:
     """统一转发:非 200 返回错误摘要(给调用方 LLM 看),成功返回响应文本。"""
-    r = httpx.request(method, f"{PANEL}{path}", headers=_headers(),
+    r = httpx.request(method, f"{PANEL}{path}", headers=_headers(), trust_env=False,
                       params=params, json=json, timeout=timeout)
     if r.status_code >= 400:
         return f"失败 HTTP {r.status_code}: {r.text[:300]}"
@@ -75,7 +80,7 @@ def get_status() -> str:
 @mcp.tool()
 def get_chat_history(oid: str, limit: int = 20) -> str:
     """取bot与某个 QQ 号的最近会话消息(默认 20 条,oid=对方 QQ 号)"""
-    r = httpx.get(f"{PANEL}/api/v1/chat/{oid}/messages", headers=_headers(),
+    r = httpx.get(f"{PANEL}/api/v1/chat/{oid}/messages", headers=_headers(), trust_env=False,
                   params={"limit": limit}, timeout=10)
     if r.status_code != 200:
         return f"查询失败 HTTP {r.status_code}: {r.text[:300]}"
@@ -94,14 +99,14 @@ def get_chat_history(oid: str, limit: int = 20) -> str:
 @mcp.tool()
 def get_mood(oid: str) -> str:
     """取bot对某个 QQ 号的当前心情值(0-1)与档位"""
-    r = httpx.get(f"{PANEL}/api/v1/mood/{oid}", headers=_headers(), timeout=10)
+    r = httpx.get(f"{PANEL}/api/v1/mood/{oid}", headers=_headers(), trust_env=False, timeout=10)
     return r.text[:500]
 
 
 @mcp.tool()
 def send_message(oid: str, content: str) -> str:
     """以bot的人设身份给某个 QQ 号发一条文本消息(写操作;content 为要发的文本)"""
-    r = httpx.post(f"{PANEL}/api/v1/takeover/{oid}/send", headers=_headers(),
+    r = httpx.post(f"{PANEL}/api/v1/takeover/{oid}/send", headers=_headers(), trust_env=False,
                    json={"content": content}, timeout=60)
     if r.status_code != 200:
         return f"发送失败 HTTP {r.status_code}: {r.text[:300]}"
@@ -131,7 +136,8 @@ def send_sticker(oid: str, description: str) -> str:
 def list_stickers(limit: int = 50) -> str:
     """列bot的表情包库(文件名+描述,默认前 50 条)——挑表情包前可先看库里有啥"""
     try:
-        items = httpx.get(f"{PANEL}/api/v1/sticker/list", headers=_headers(), timeout=15).json().get("items", [])
+        response = httpx.get(f"{PANEL}/api/v1/sticker/list", headers=_headers(), trust_env=False, timeout=15)
+        items = response.json().get("items", [])
     except Exception as e:
         return f"查询失败: {e}"
     out = []

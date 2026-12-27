@@ -91,3 +91,4 @@ backups/
 
 # MCP 接入配置含面板 token,同 .env 不入库(2026-11-24 方案二)
 .mcp.json
+.m2-credentials-*.tmp

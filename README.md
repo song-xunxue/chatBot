@@ -1,6 +1,6 @@
 # MyChat — 智能陪伴聊天机器人
 
-**[双栈开发计划与阶段验收（M1～M9）](DEVELOPMENT_PLAN.md)** · [世界书设计](V3.0-local/docs/09-世界书设计.md)
+**[双栈开发计划与阶段验收（M1～M9）](DEVELOPMENT_PLAN.md)** · [世界书设计](V3.0-local/docs/09-世界书设计.md) · [通道鉴权与凭据轮换](Vdafeiyu/docs/09-通道MCP实现方案.md)
 
 > 日期: 2026-06-15（2026-10-27 更新状态与 AI 访客条目）
 > 状态: V3.0 本地双栈运行中（标准 QQ 号 + NapCat/OneBot v11；2026-10-27 全文重写）

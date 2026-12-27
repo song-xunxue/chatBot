@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     # 1.服务端
     server_host: str = "0.0.0.0"
     server_port: int = 8000
-    access_token: str = "change-me-please"  # 单人场景访问令牌(Web 面板 REST 鉴权,M7 用)
+    access_token: str = ""  # 单人场景访问令牌(Web 面板 REST 鉴权,M7 用)
     cors_origins: str = ""  # Web 面板 CORS 允许的 origin(逗号分隔;空则用默认 dev origin localhost:5173)
 
     # 2.Redis(云端 Docker)
@@ -269,9 +269,14 @@ class Settings(BaseSettings):
     #    反向(大肥鱼→小肥鱼):harness_* 工具 → 本服务 → DSH 插件的 HTTP 路由(端口每次启动会变,由插件经 MCP 上报)。
     channel_enable: bool = True         # 通道总开关(REST + 大肥鱼侧 harness_* 工具注册)
     channel_persona_template_id: str = "channel_template"  # 通道角色模板卡 id(每个小肥鱼会话克隆一张独立卡)
-    channel_dsh_endpoint: str = ""      # DSH 插件路由的静态兜底地址(如 http://127.0.0.1:56274;空=只用插件上报的动态端口)
+    channel_token: str = ""             # DSH 上报专用，须与面板令牌不同
+    channel_allowed_qq: str = ""        # 可调用只读通道工具的 QQ 对象编号，逗号分隔。空列表拒绝全部
+    channel_allow_write: bool = False   # 仅管理端可授权写派发。QQ 模型永远只能发只读任务
+    channel_dsh_endpoint: str = ""      # 兼容旧配置。静态地址不能代替带认证的实时上报
+    channel_heartbeat_ttl: int = Field(default=180, ge=1, le=86400)  # 上报有效期，秒
+    channel_task_timeout: int = Field(default=1800, ge=1, le=604800)  # 后台回执期限，超时可补报
     channel_owner_qq: str = ""          # 任务结果推送的 QQ 号(空=不推送;须为纯数字)
-    channel_dispatch_wait_default: int = 180  # 等小肥鱼当面回话的默认秒数(harness_send)
+    channel_dispatch_wait_default: int = Field(default=180, ge=1, le=900)  # 等小肥鱼当面回话的默认秒数(harness_send)
     channel_inbound_max_chars: int = 2000     # 小肥鱼单条消息入站上限(字符)
     channel_peer_memory_max_chars: int = 4000  # 小肥鱼上报的记忆摘要上限(字符)
 

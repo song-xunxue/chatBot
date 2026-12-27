@@ -31,7 +31,7 @@ Start-Process -FilePath 'C:\Users\26904\.dsh\runtime\redis8\Redis-8.10.2-Windows
 
 ```powershell
 Start-Process -FilePath 'C:\Users\26904\anaconda3\envs\mychat\python.exe' `
-  -ArgumentList 'D:\code\Git_Local\ChatBot\Vdafeiyu\server\scripts\local_dev.py','--port','8081','--token','114507xX','--no-seed' `
+  -ArgumentList 'D:\code\Git_Local\ChatBot\Vdafeiyu\server\scripts\local_dev.py','--port','8081','--require-redis','--no-seed' `
   -WorkingDirectory 'D:\code\Git_Local\ChatBot\Vdafeiyu' `
   -RedirectStandardOutput 'D:\code\Git_Local\ChatBot\Vdafeiyu\logs\server.out.log' `
   -RedirectStandardError 'D:\code\Git_Local\ChatBot\Vdafeiyu\logs\server.err.log' `
@@ -57,15 +57,16 @@ launcher\start-napcat.cmd
 
 | 键 | 值 | 说明 |
 |---|---|---|
-| `ONEBOT_WS_TOKEN` | `daifeiyu-local-8081` | 与 NapCat 的 WS 配置一致 |
+| `ONEBOT_WS_TOKEN` | `由本栈私有 .env 提供` | 与 NapCat 的 WS 配置一致 |
 | `ONEBOT_SELF_ID` | `3682822273` | 大肥鱼的 QQ |
 | `REDIS_URL` | `redis://127.0.0.1:6380/0` | 独立记忆库 |
-| `ACCESS_TOKEN` | `114507xX` | 面板/API 鉴权 |
+| ACCESS_TOKEN | 本栈私有 .env | 面板/API 管理，禁止传给 DSH |
+| CHANNEL_TOKEN | 本栈私有 .env | 仅用于插件上报 |
 | `CHAT_PROVIDER` | `deepseek` | 云端模型 |
 
 ## 面板
 
-<http://127.0.0.1:8081>（token `114507xX`）；手机走局域网 `http://10.170.5.251:8081`。
+<http://127.0.0.1:8081>（登录请读取本栈 .env 的 ACCESS_TOKEN）；手机走局域网 `http://10.170.5.251:8081`。
 
 ## 数据在哪
 

@@ -15,6 +15,8 @@ demo 会话已有历史(has_history)则整段跳过,真 redis 模式重复启动
 变更说明:
   1. 初版:redis 探测回退 fakeredis + 幂等种子 + dist 缺失提示 + 局域网地址/token 来源打印
   2. REAL/WARN 两分支打印统一走 _mask_url 打码(REDIS_URL 内嵌密码防终端泄漏)
+
+2026-12-27 M2 令牌仅从配置读取，生产启动器要求真实 Redis。
 """
 import argparse
 import asyncio
@@ -31,19 +33,18 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 # 模块 import 安全:模块级副作用仅上面这一处 sys.path 调整;core.config/storage/main 等重导入
-# 全部延后到函数内。原因有二:
-# 1. --token 须在 core.config 实例化之前覆盖 os.environ(pydantic-settings 在 Settings()
-#    实例化时读取 env 快照,之后再改环境变量对 settings.access_token 无效);
-# 2. 测试文件 import scripts.local_dev 时不触发 uvicorn/种子等运行期副作用。
+# 全部延后到函数内，不在导入时运行 uvicorn 或注入演示数据。
 
 
 def _parse_args() -> argparse.Namespace:
-    """解析命令行参数:端口默认 8091(V3.0 线上同款)/监听地址默认全网卡/跳过种子/覆盖面板 token"""
+    """解析命令行参数:端口默认 8091(V3.0 线上同款)/监听地址默认全网卡/跳过种子/生产实例要求真实 Redis"""
     parser = argparse.ArgumentParser(description="V3.0 local dev launcher (auto fakeredis fallback)")
     parser.add_argument("--port", type=int, default=8091, help="listen port (default 8091)")
     parser.add_argument("--host", default="0.0.0.0", help="listen host (default 0.0.0.0)")
     parser.add_argument("--no-seed", action="store_true", help="skip demo chat/score/mood seed")
-    parser.add_argument("--token", default=None, help="override ACCESS_TOKEN before app config load")
+    parser.add_argument("--require-redis", action="store_true", help="fail if Redis is unavailable")
+    if any(arg.startswith("--token") for arg in sys.argv[1:]):
+        parser.error("令牌请配置到本栈 .env，请勿通过命令行传入")
     return parser.parse_args()
 
 
@@ -81,14 +82,16 @@ def _mask_url(url: str) -> str:
     return re.sub(r"(://[^@/]*:)[^@]+(@)", r"\1***\2", url)
 
 
-def setup_redis() -> str:
+def setup_redis(*, require_redis: bool = False) -> str:
     """探测并决定 redis 模式:可达返回 REAL(什么都不注入);不可达 [WARN] 后注入 fakeredis 返回 FAKEREDIS。
     必须在 uvicorn.run 之前完成:lifespan(main.py)首次 get_redis() 连不上会直接启动失败。"""
     from core.config import settings
     if probe_redis():
         print(f"[local_dev] redis mode: REAL ({_mask_url(settings.redis_url)})")
         return "REAL"
-    print(f"[WARN] redis unreachable ({_mask_url(settings.redis_url)}) -> fallback to FAKEREDIS (in-memory, lost on exit)")
+    if require_redis:
+        raise SystemExit("[local_dev] Redis 不可用，已停止启动以保护持久化任务台账")
+    print("[WARN] Redis unavailable, demo data is in memory only")
     inject_fakeredis()
     print("[local_dev] redis mode: FAKEREDIS")
     return "FAKEREDIS"
@@ -171,30 +174,18 @@ def detect_lan_ip() -> str:
     return ""
 
 
-def token_info(cli_token: str | None) -> tuple[str, str]:
-    """返回 (生效 ACCESS_TOKEN 值, 来源描述);优先级 --token > 环境变量 ACCESS_TOKEN > V3.0/.env > 代码默认值"""
-    from core.config import settings, PROJECT_ROOT
-    if cli_token:
-        return cli_token, "--token (os.environ override)"
-    env_val = os.environ.get("ACCESS_TOKEN")
-    if env_val is not None:
-        return env_val, "env ACCESS_TOKEN"
-    env_file = PROJECT_ROOT / ".env"
-    if env_file.is_file():
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            if line.strip().startswith("ACCESS_TOKEN="):  # .env 显式配置了 token
-                return settings.access_token, ".env (V3.0/.env)"
-    return settings.access_token, "default (change-me-please)"
-
-
 def main() -> None:
-    """启动编排:token 覆盖 -> redis 探测/注入 -> 种子 -> dist 检查 -> 信息打印 -> uvicorn"""
+    """先检查令牌是否配置，启动器不接收、不输出任何令牌值。"""
     args = _parse_args()
-    if args.token:
-        # 必须发生在 import core.config 之前(本函数内后续的惰性导入才触发 Settings() 实例化)
-        os.environ["ACCESS_TOKEN"] = args.token
-    # 1. redis 探测/回退注入(在 uvicorn 之前:lifespan 首连失败会启动失败)
-    mode = setup_redis()
+    from core.config import settings
+    if not settings.access_token.strip():
+        raise SystemExit("[local_dev] 请在本栈 .env 配置独立 ACCESS_TOKEN")
+    if settings.channel_enable and settings.channel_token == settings.access_token:
+        raise SystemExit("[local_dev] CHANNEL_TOKEN 不可与 ACCESS_TOKEN 相同")
+    mode = setup_redis(require_redis=args.require_redis)
+    if mode == "FAKEREDIS":
+        settings.channel_enable = False  # 内存演示库重启后丢失，不能接收任务
+        print("[WARN] channel disabled in demo mode")
     # 2. 种子(asyncio.run 独立事件环,在 uvicorn 事件环之前跑完;--no-seed 跳过)
     if args.no_seed:
         print("[local_dev] seed: skipped (--no-seed)")
@@ -211,9 +202,7 @@ def main() -> None:
     # 3. dist 检查(缺 dist 仅提示;API 照常)
     check_dist()
     # 4. token 与访问地址打印(面板与 API 同源同端口;手机连同一局域网直接开面板)
-    tok, src = token_info(args.token)
-    print(f"[local_dev] ACCESS_TOKEN = {tok}  (source: {src})")
-    print("[local_dev] REST auth: header 'X-Access-Token: <token>' or query '?token=<token>'")
+    print("[local_dev] REST auth configured (X-Access-Token)")
     ip = detect_lan_ip()
     if ip:
         print(f"[local_dev] LAN  : http://{ip}:{args.port}   (panel + API, same origin)")
@@ -224,7 +213,7 @@ def main() -> None:
     import uvicorn
     from main import app
     print(f"[local_dev] starting uvicorn on {args.host}:{args.port} ...")
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False)
 
 
 if __name__ == "__main__":

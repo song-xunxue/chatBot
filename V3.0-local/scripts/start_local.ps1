@@ -8,15 +8,13 @@ server/scripts/local_dev.py -> 轮询 /health 就绪后打印访问地址与鉴�
 
 2026-10-25
 变更说明:
-    1. 初版: 参数化(Port/Token/NoSeed/Python/SkipOllama) + Ollama 探活与离线拉起 + 模型/前端产物检查
-       + 新窗口启动服务 + /health 轮询(最多 60s) + 地址/token 来源/REST 鉴权提示汇总打印
+    1. 初版: 参数化(Port/NoSeed/Python/SkipOllama) + Ollama 探活与离线拉起 + 模型/前端产物检查
+       + 新窗口启动服务 + /health 轮询(最多 60s) + 地址/REST 鉴权提示汇总打印
 #>
 
 param(
     # 服务监听端口(透传 local_dev.py --port,默认与 V3.0 线上同款 8091)
     [int]$Port = 8091,
-    # 面板/REST 鉴权 token;留空则按 环境变量 ACCESS_TOKEN > V3.0/.env > 默认值 依次解析(与 local_dev.py 内部一致)
-    [string]$Token = "",
     # 跳过种子数据(透传 local_dev.py --no-seed)
     [switch]$NoSeed,
     # python.exe 完整路径(conda 不在 PATH 中须用完整路径调用,默认 mychat 环境的解释器)
@@ -137,30 +135,7 @@ if (Test-Path $DistIndex) {
     Write-Host "        面板将不可用,REST API 照常;需要面板请先在 V3.0/dashboard 执行 npm run build"
 }
 
-# ---------- 5. token 解析(优先级与 local_dev.py 的 token_info 一致) ----------
-$ResolvedToken = ""
-$TokenSource   = ""
-if ($Token -ne "") {
-    $ResolvedToken = $Token
-    $TokenSource   = "脚本参数 -Token"
-} elseif (-not [string]::IsNullOrEmpty($env:ACCESS_TOKEN)) {
-    $ResolvedToken = $env:ACCESS_TOKEN
-    $TokenSource   = "环境变量 ACCESS_TOKEN"
-} elseif (Test-Path $EnvFile) {
-    # 逐行找首个 ACCESS_TOKEN= 行(锚定行首,不会误匹配 XX_ACCESS_TOKEN 之类)
-    $line = Get-Content -Path $EnvFile | Where-Object { $_ -match '^\s*ACCESS_TOKEN\s*=' } | Select-Object -First 1
-    if ($null -ne $line) {
-        # 取等号右侧,去首尾空白与包裹引号([char]34 双引号 / [char]39 单引号)
-        $ResolvedToken = ($line -split '=', 2)[1].Trim().Trim([char]34).Trim([char]39)
-        $TokenSource   = "V3.0/.env"
-    }
-}
-if ($ResolvedToken -eq "") {
-    $ResolvedToken = "change-me-please"
-    $TokenSource   = "代码默认值"
-}
-Write-Host "[INFO] ACCESS_TOKEN 来源: $TokenSource"
-
+# 5. 服务自行读取本栈 .env，启动参数和日志均不包含凭据。
 # ---------- 6. 启动 server(新控制台窗口) ----------
 if (Test-HttpOk "http://127.0.0.1:$Port/health") {
     Write-Host "[警告] 端口 $Port 已有服务在响应 /health,可能已有实例在运行" -ForegroundColor Yellow
@@ -170,9 +145,6 @@ if (Test-HttpOk "http://127.0.0.1:$Port/health") {
 # 用 -f 格式化避免反引号转义引号的易错写法;路径含空格也安全
 $serverArgs = '"{0}" --port {1}' -f $ServerScript, $Port
 if ($NoSeed) { $serverArgs += ' --no-seed' }
-# 显式传 --token(值与上面解析结果一致),确保服务实际生效的 token 与本脚本打印的完全相同
-$serverArgs += ' --token "{0}"' -f $ResolvedToken
-
 Write-Host "[INFO] 新窗口启动服务: $Python $serverArgs"
 # 控制台程序经 Start-Process 启动会自动开独立控制台窗口,服务日志在那个窗口里看
 Start-Process -FilePath $Python -ArgumentList $serverArgs -WorkingDirectory $V3Root
@@ -204,8 +176,7 @@ if ($ready) {
     } else {
         Write-Host "  局域网访问  : 未能自动探测本机 IPv4,请用 ipconfig 自查后替换地址中的主机名"
     }
-    Write-Host "  ACCESS_TOKEN: $ResolvedToken  (来源: $TokenSource)"
-    Write-Host "  REST 鉴权   : 请求头携带 X-Access-Token: $ResolvedToken"
+    Write-Host "  REST 鉴权   : 本栈 .env 的 ACCESS_TOKEN，仅在面板登录时使用"
     Write-Host "  说明        : NapCat 不由本脚本启动,需单独运行"
 } else {
     Write-Host ""

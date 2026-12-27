@@ -15,6 +15,7 @@ redis 注入说明:脚本注入与 conftest 的 fake_redis 注入的是同一模
 import asyncio
 
 import fakeredis
+import pytest
 
 import scripts.local_dev as local_dev
 import storage.redis_client as redis_client
@@ -76,3 +77,28 @@ def test_http_smoke_with_lifespan(fake_redis):
         assert oids == {"demo", "demo2_alice", "demo3_bob"}  # 3 个种子会话齐活
         resp3 = client.get("/api/v1/chat/sessions")  # 不带 token 必须被 401 拒绝
         assert resp3.status_code == 401
+
+
+def test_require_redis_fails_before_demo_injection(monkeypatch):
+    monkeypatch.setattr(local_dev, "probe_redis", lambda: False)
+    monkeypatch.setattr(local_dev, "inject_fakeredis", lambda: pytest.fail("生产启动不得回退内存台账"))
+    with pytest.raises(SystemExit, match="Redis"):
+        local_dev.setup_redis(require_redis=True)
+
+
+def test_removed_token_flag_does_not_echo_value(monkeypatch, capsys):
+    monkeypatch.setattr(local_dev.sys, "argv", ["local_dev", "--token", "private-fixture"])
+    with pytest.raises(SystemExit):
+        local_dev._parse_args()
+    assert "private-fixture" not in capsys.readouterr().err
+
+
+def test_local_launch_refuses_missing_or_shared_secret(monkeypatch):
+    monkeypatch.setattr(local_dev.sys, "argv", ["local_dev"])
+    monkeypatch.setattr(settings, "channel_enable", True)
+    monkeypatch.setattr(settings, "access_token", "")
+    with pytest.raises(SystemExit, match="ACCESS_TOKEN"):
+        local_dev.main()
+    monkeypatch.setattr(settings, "access_token", settings.channel_token)
+    with pytest.raises(SystemExit, match="CHANNEL_TOKEN"):
+        local_dev.main()

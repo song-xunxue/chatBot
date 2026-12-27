@@ -1,12 +1,11 @@
 """
 通道工具(2026-11-25 大肥鱼↔DSH 通道,大肥鱼侧):
 把「认识哪些小肥鱼 / 翻它的记忆 / 跟它说话 / 派活 / 查进度」做成 tool-loop 里模型可自主调用的工具。
-注册表是进程级的,所以 QQ 侧与通道侧都看得到——QQ 上有人说「让小肥鱼帮我查个东西」时大肥鱼能直接派。
+进程级注册，实际展示及执行均按 QQ 对象授权。
 
 护栏:
-  - 防递归:通道回合里(对象是某个小肥鱼)禁止再把话转给别的会话,否则两个 AI 能互相转发到天荒地老。
-  - 只读默认:派活默认 allow_write=False(任务框写明「只读,除非正文写明已授权写入」);
-    要放开必须由模型显式传 allow_write=true——这是提示词层面的约束,不是沙箱。
+  - 所有工具在读取会话和台账前校验 QQ 对象白名单。通道对象无权查看或转派。
+  - 此处仅允许只读任务。授权写入由管理端单独确认，DSH 侧只读约定仍非沙箱。
   - 当面问话(harness_send)会等对方跑完一轮,可能要一两分钟;能用派活(harness_dispatch)就别用问话。
   - 失败一律返回原因文本给模型(既有约定),不阻塞主流程。
 
@@ -15,6 +14,8 @@
 2026-11-25
 变更说明：
   1. 新建:harness_list_sessions / harness_read_memory / harness_send / harness_dispatch / harness_task_status
+
+2026-12-27 M2 工具执行前校验调用者，模型不能自行授予写权限。
 """
 import logging
 
@@ -25,10 +26,11 @@ logger = logging.getLogger(__name__)
 
 async def _guard(ctx) -> str:
     """通道回合内禁止再转话给别的会话(防 AI 互转死循环)"""
+    from channel.policy import can_use_tools
     from channel.service import is_channel_oid
     if is_channel_oid(ctx.object_id):
         return "(你现在就在通道里和一个小肥鱼说话,不能把话再转给别的会话;有需要直接跟它说)"
-    return ""
+    return "" if can_use_tools(ctx.object_id) else "(无权访问通道)"
 
 
 async def _catch(coro, what: str) -> str:
@@ -38,8 +40,8 @@ async def _catch(coro, what: str) -> str:
     except ChannelError as e:
         return f"({what}失败:{e})"
     except Exception as e:                     # 兜底:任何异常都转文本,绝不打断对话
-        logger.warning("通道工具 %s 异常: %s", what, e, exc_info=True)
-        return f"({what}失败:{e})"
+        logger.warning("通道工具 %s 异常: %s", what, type(e).__name__)
+        return f"({what}失败，请稍后核对)"
 
 
 class HarnessListSessions(Tool):
@@ -53,6 +55,8 @@ class HarnessListSessions(Tool):
     parameters = {"type": "object", "properties": {}}
 
     async def execute(self, args: dict, ctx) -> str:
+        if msg := await _guard(ctx):
+            return msg
         from channel import service
 
         async def _go():
@@ -66,7 +70,7 @@ class HarnessListSessions(Tool):
                            f"聊过 {int(s.get('turns', 0))} 轮"
                            + (f" | 工作区 {s['workspace']}" if s.get("workspace") else ""))
             return "\n".join(out)
-        return await _catch(_go(), "查看小肥鱼列表")   # 列表只读无害:通道回合里也允许看
+        return await _catch(_go(), "查看小肥鱼列表")
 
 
 class HarnessReadMemory(Tool):
@@ -83,6 +87,8 @@ class HarnessReadMemory(Tool):
     }
 
     async def execute(self, args: dict, ctx) -> str:
+        if msg := await _guard(ctx):
+            return msg
         from channel import service
 
         async def _go():
@@ -121,7 +127,7 @@ class HarnessSend(Tool):
         async def _go():
             sid = await service.resolve_session(ctx.redis, str(args.get("session", "")))
             rec = await service.dispatch(ctx.redis, sid, str(args.get("text", "")), wait=True,
-                                         timeout=int(args.get("wait_seconds", 0) or 0))
+                                         timeout=args.get("wait_seconds", 0))
             return _fmt_sent(rec, waiting=True)
         return await _catch(_go(), "向小肥鱼问话")
 
@@ -133,14 +139,13 @@ class HarnessDispatch(Tool):
         "给某个小肥鱼派一个活,它会自己在会话里干,干完带任务号回你(届时你会收到,不用一直等)。"
         "task 里讲清:要什么结果、有哪些约束、交回来什么形式。"
         "默认按「只读」派(它只做阅读/分析/检索,不改文件、不执行有副作用的命令);"
-        "只有对方明确同意让它改东西时才传 allow_write=true。"
+        "需要写入时请用户从管理端单独授权。"
     )
     parameters = {
         "type": "object",
         "properties": {
             "session": {"type": "string", "description": "小肥鱼的 session_id 或标题"},
             "task": {"type": "string", "description": "任务说明(结果/约束/交付形式)"},
-            "allow_write": {"type": "boolean", "description": "是否授权它改文件/执行有副作用的命令(默认 false)"},
         },
         "required": ["session", "task"],
     }
@@ -150,10 +155,12 @@ class HarnessDispatch(Tool):
             return msg
         from channel import service
 
+        if args.get("allow_write", False) is not False:
+            return "(QQ 仅支持只读任务，写入须由管理端授权)"
+
         async def _go():
             sid = await service.resolve_session(ctx.redis, str(args.get("session", "")))
-            rec = await service.dispatch(ctx.redis, sid, str(args.get("task", "")),
-                                         allow_write=bool(args.get("allow_write", False)), wait=False)
+            rec = await service.dispatch(ctx.redis, sid, args.get("task", ""), wait=False)
             return _fmt_sent(rec, waiting=False)
         return await _catch(_go(), "派活")
 
@@ -172,6 +179,8 @@ class HarnessTaskStatus(Tool):
     }
 
     async def execute(self, args: dict, ctx) -> str:
+        if msg := await _guard(ctx):
+            return msg
         from channel import service
 
         async def _go():
@@ -191,7 +200,8 @@ class HarnessTaskStatus(Tool):
 
 
 _LABEL = {"queued": "已排出还没送到", "running": "它正在干", "done": "已完成",
-          "failed": "没成", "busy": "它正忙没接", "not_found": "找不到这个会话", "error": "送达失败"}
+          "failed": "没成", "busy": "它正忙没接", "not_found": "找不到这个会话", "error": "送达失败",
+          "unknown": "待核对，请勿重复派发", "rejected": "派发被拒绝"}
 
 
 def _fmt_sent(rec: dict, *, waiting: bool) -> str:
@@ -203,6 +213,8 @@ def _fmt_sent(rec: dict, *, waiting: bool) -> str:
         return out
     if st == "failed":
         return f"(它这一轮跑完了,但没有专门回话:{rec.get('result', '')[:200]})"
+    if st == "unknown":
+        return f"(任务 {rec['id']} 送达或回执状态待核对，请勿自动重发)"
     if st in ("queued", "running"):
         tail = (f"任务号 {rec['id']};它这一轮跑完后会带任务号回你"
                 if waiting else f"任务号 {rec['id']};它干完会带任务号回你,到时再告诉对方结果")

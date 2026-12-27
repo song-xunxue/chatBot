@@ -42,6 +42,12 @@ def _no_real_llm(monkeypatch):
     避免评分/反推/Memory 编码等 LLM 调用在测试中真烧 API;真实 LLM 验证走 scripts/real_llm_check.py。
     同时把 provider 选择项重置为默认 glm(隔离本地 .env 的 CHAT_PROVIDER/REVERSE_INFER_PROVIDER 覆盖,
     使测试不依赖部署环境配置,固定按 glm mock 路径跑)。"""
+    # 面板不再内置可用口令。只为测试进程注入替身，避免依赖本机配置。
+    monkeypatch.setattr(settings, "access_token", "pytest-panel")
+    monkeypatch.delenv("CHANNEL_MCP_ADMIN", raising=False)
+    monkeypatch.setattr(settings, "channel_token", "pytest-channel")
+    monkeypatch.setattr(settings, "channel_allowed_qq", "")
+    monkeypatch.setattr(settings, "channel_allow_write", False)
     monkeypatch.setattr(settings, "glm_api_key", "")
     monkeypatch.setattr(settings, "deepseek_api_key", "")
     monkeypatch.setattr(settings, "siliconflow_api_key", "")

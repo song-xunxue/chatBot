@@ -13,6 +13,8 @@ LLM + tools → function calling 决策 tool_calls → 执行工具 → 结果�
 变更说明:
   1. system_prompt 为空时不发空 system 消息(与 stage_build_messages 同口径:无 system_prompt
      就没有 system 消息;部分 provider 拒收空 content)
+
+2026-12-27 M2 对未授权对象隐藏通道工具，不记录通道工具参数和结果。
 """
 import logging
 
@@ -30,7 +32,11 @@ async def run_tool_loop(provider, system_prompt: str, user_text: str,
     history_messages:list[Message](对话历史,转 dict 拼 payload)。
     registry:ToolRegistry(提供 openai_tools + call)。tctx:ToolContext(redis+object_id)。
     无工具调用或达上限时返回最后一段文本。"""
+    from channel.policy import can_use_tools
     tools_schema = registry.openai_tools()
+    if not can_use_tools(tctx.object_id):
+        tools_schema = [item for item in tools_schema
+                        if not item.get("function", {}).get("name", "").startswith("harness_")]
     # 构造 payload messages(system + 历史 + 本次 user);system 为空时不发空 system 消息
     msgs: list[dict] = [{"role": "system", "content": system_prompt}] if system_prompt else []
     msgs += [{"role": m.role, "content": m.content} for m in history_messages]
@@ -65,8 +71,10 @@ async def run_tool_loop(provider, system_prompt: str, user_text: str,
             args = extract_json_object(tc["arguments"]) or {}
             try:
                 result = await registry.call(tc["name"], args, tctx)
-                logger.info("tool-loop 调用工具 %s args=%s → %s",
-                            tc["name"], args, str(result)[:100])
+                if tc["name"].startswith("harness_"):
+                    logger.info("tool-loop 调用了通道工具 %s", tc["name"])
+                else:
+                    logger.info("tool-loop 调用工具 %s args=%s → %s", tc["name"], args, str(result)[:100])
             except Exception as e:
                 logger.exception("tool %s execute failed", tc["name"])
                 result = f"[工具 {tc['name']} 执行失败: {e}]"
