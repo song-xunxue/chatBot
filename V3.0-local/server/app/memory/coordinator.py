@@ -13,7 +13,7 @@ per-oid 锁(RMW 一致性)、上限淘汰+物理清理、单例双检锁+初始�
 2026-07-07
 变更说明：
   1. 记忆优化阶段1/2/3:retrieve 加向量重排(BM25+embedding RRF)+ _upsert_fact_dedup 语义去重
-     (cosine 替 Jaccard)+ extract 批量化(每 N 轮)+ 评分联动 importance + 激活 core 层(渲染+升级)
+     (cosine 替 Jaccard)+ extract 批量化(每 N 轮)+ 评分联动 importance（2026-12-31 已移除）+ 激活 core 层(渲染+升级)
 
 2026-10-26
 变更说明：
@@ -268,24 +268,19 @@ class MemoryCoordinator:
         if removed:
             logger.info("core 上限淘汰 %d 条(max=%d,余 %d)", removed, max_core, len(core_list))
 
-    async def _apply_score_to_recalled(self, oid: str, ctx, sign: int) -> None:
-        """2026-08-13 useful_score RL credit assignment:本轮被召回的记忆(ctx.memory_meta.hit_mids)
-        随本轮评分集体增减 useful_score(sign=+1 强化/-1 衰减)。调用方须持 _lock(oid)。
-        手动档 tier>=0 与 locked 跳过(不动用户显式设定);步长 settings.memory_useful_score_delta。"""
+    async def _apply_score_to_recalled(self, oid: str, ctx) -> None:
+        """只更新本轮实际召回且有独立归因的自动档记忆。调用方持有对象锁。"""
         from core.config import settings
-        mids = []
-        meta = getattr(ctx, "memory_meta", None) or {}
-        if isinstance(meta, dict):
-            hm = meta.get("hit_mids") or []
-            if isinstance(hm, list):
-                mids = [str(x) for x in hm if x]
-        if not mids:
-            return
-        delta = float(settings.memory_useful_score_delta) * sign
-        for mid in mids:
+        votes = getattr(ctx, "memory_votes", {})
+        hits = (getattr(ctx, "memory_meta", None) or {}).get("hit_mids", [])
+        for mid in dict.fromkeys(hits):
+            sign = votes.get(mid)
+            if type(sign) is not int or sign not in (-1, 1):
+                continue
             m = await store.get_long_term(self.redis, oid, mid)
-            if not m or m.locked or m.tier >= 0:
-                continue   # 锁定 / 手动档不动
+            if not m or m.forgotten or m.locked or m.tier >= 0:
+                continue
+            delta = float(settings.memory_useful_score_delta) * sign
             m.useful_score = max(0.0, min(1.0, m.useful_score + delta))
             await store.upsert_long_term(self.redis, oid, m)
 
@@ -334,15 +329,9 @@ class MemoryCoordinator:
                 return
             oid = ctx.object_id
             model = self._summary_model()
-            # 2026-11-08 P0-1(RL 回流解锁):评分回流移出「if facts + 每 6 轮节拍」双重门控——
-            # 原版只在抽出 facts 的那一轮回流,5/6 轮的评分信号丢失,用进废退闭环名存实亡。
-            # 每轮只要有评分就对召回记忆集体增减(锁与原用法一致)。
-            score_final = getattr(ctx, "last_score", -1.0)
-            if score_final >= 0:
-                sign = 1 if score_final >= 85 else (-1 if score_final < 60 else 0)
-                if sign:
-                    async with self._lock(oid):
-                        await self._apply_score_to_recalled(oid, ctx, sign)
+            if getattr(ctx, "memory_votes", None):
+                async with self._lock(oid):
+                    await self._apply_score_to_recalled(oid, ctx)
             # 2026-07-07 拟人化:取角色对用户的称呼,传给 encoder 让记忆用具体称呼(如"主人喜欢动漫")
             _pc = getattr(ctx, "persona_card", None)
             user_alias = (_pc.user_alias if _pc else "") or ""
@@ -389,14 +378,7 @@ class MemoryCoordinator:
                           else await store.get_working_span(self.redis, oid, extract_n))
                 facts = await encoder.extract_facts_batch(recent, self.llm, model, user_alias=user_alias)
                 if facts:
-                    # 2026-07-07 优化3:评分联动 importance(本轮高分 +0.1 强化/低分 -0.1 弱化新 facts)
-                    # 2026-11-08 P0-1:RL 回流已上移至 on_turn_complete 顶部(每轮必调,不再依赖本节拍)
-                    score_final = getattr(ctx, "last_score", -1.0)
-                    if score_final >= 0:
-                        delta = 0.1 if score_final >= 85 else (-0.1 if score_final < 60 else 0.0)
-                        if delta:
-                            for f in facts:
-                                f["importance"] = max(0.0, min(1.0, float(f.get("importance", 0.5)) + delta))
+                    # 多轮抽取的事实保留各自重要性，避免末轮人设分影响整批。
                     async with self._lock(oid):
                         existing = await store.get_all_long_term(self.redis, oid)
                         for f in facts:

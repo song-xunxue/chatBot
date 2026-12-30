@@ -65,6 +65,9 @@ async def _run_turn(ctx: MessageContext) -> AsyncIterator[str]:
     await stage_mood_inject(ctx, redis)
     # on_before_llm:prompt 拼装后、调 LLM 前;STOP 则跳过 LLM(插件可自产 ctx.reply_text)
     skip_llm = bus is not None and await bus.fire(ON_BEFORE_LLM, ctx) == HookResult.STOP
+    if skip_llm:
+        # 插件直接回复时没有实际调用对话模型，不能把候选记忆当作生成依据。
+        ctx.memory_evidence = {}
     if skip_llm and ctx.plugin_meta.get("held") and not ctx.reply_text:
         # reply_enhance 已将输入放入 Redis 缓冲，等凑齐后随合并回合记录一次。
         return

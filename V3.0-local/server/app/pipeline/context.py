@@ -14,7 +14,7 @@
 
 2026-07-07
 变更说明：
-  1. 记忆优化阶段2:新增 last_score 字段(stage_score 填,memory extract 联动 importance 高分强化/低分弱化)
+  1. 记忆优化阶段2:新增 last_score 字段。2026-12-31 起记忆只接受独立的逐条归因。
   2. continuous_send 插件:新增 qq_msg_id(webhook 填)+ reply_sent(插件分段发后置 True,webhook 跳过默认单条下发)
 
 2026-10-26
@@ -62,7 +62,9 @@ class MessageContext:
     created_ts: int = 0                                 # 消息时间戳(webhook 注入)
     # mood(stage_mood_inject 填充)
     mood_value: float = 0.5                             # 当前 mood 值[0,1],0.5 中性
-    last_score: float = -1.0                            # 本轮回复评分(stage_score 填,memory extract 联动 importance;2026-07-07 优化3;-1=未评分)
+    last_score: float = -1.0                            # 兼容原评分展示，未评分为 -1
+    memory_evidence: dict[str, str] = field(default_factory=dict, repr=False)  # 本轮注入正文，仅供同源评审
+    memory_votes: dict[str, int] = field(default_factory=dict)                 # 逐条贡献，缺失时不更新
     qq_msg_id: str = ""                                 # QQ 被动回复 msg_id(webhook 填,continuous_send 插件分段发送用;2026-07-07)
     reply_sent: bool = False                            # DSH 预置以屏蔽 QQ，QQ 有确认后才置位
     turn_id: str = field(default_factory=lambda: uuid4().hex)

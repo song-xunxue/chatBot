@@ -62,6 +62,15 @@ async def test_isolate_before_matching_and_accounting(fake_redis, owner, other):
     assert set(meta["hit_mids"]) == {"m1", "m2", "m3"}
 
 
+async def test_judge_receives_only_visible_attributable_facts(fake_redis):
+    await _seed(fake_redis, "101", "own", "蓝莓果冻")
+    await _seed(fake_redis, "102", "other", "蓝莓蛋糕")
+    await wb.upsert_entry(fake_redis, WbEntry(id="global", content="公共设定", mode="always"))
+    ctx = MessageContext(object_id="101", user_text="蓝莓", system_prompt="测试人设")
+    await stage_memory_retrieve(ctx, fake_redis)
+    assert ctx.memory_evidence == {"own": "蓝莓果冻"}
+
+
 async def test_invalid_and_stale_references_do_not_leak(fake_redis):
     for i, ref in enumerate(("", "bad", "101:", "core:101:old", "101:deleted", "reflect:101")):
         await wb.upsert_entry(fake_redis, WbEntry(id=f"bad{i}", content="过期", source="memory",

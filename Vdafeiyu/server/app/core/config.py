@@ -136,7 +136,7 @@ class Settings(BaseSettings):
     memory_forget_threshold: float = 0.3
     memory_forget_halflife_hours: float = 72.0
     # 2026-08-13 useful_score 用进废退(三档衰减闭环)
-    memory_useful_score_delta: float = 0.1        # 评分驱动增减步长(本轮>=85 +δ / <60 -δ)
+    memory_useful_score_delta: float = 0.1        # 单条记忆有帮助时增加、误用时减少的步长
     # 2026-11-08 P0-4(A4 解耦):默认改 0.5——importance(写时显著度)与 useful_score(RL 实证效用)
     #    是两种语义,旧默认让 importance>=0.8 的记忆出生即 T2 永不衰减(衰减体系被初始值主导)
     memory_useful_score_init: str = "0.5"  # 新记忆 useful_score 初始(0.5|importance;推荐 0.5)

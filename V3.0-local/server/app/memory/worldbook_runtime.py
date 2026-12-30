@@ -121,10 +121,13 @@ async def inject(ctx, redis) -> None:
         tokens = result["tokens"] + sum(e.token_estimate for e in extra)
         ctx.worldbook_sections = worldbook.render_sections(kept + extra, now) if extra else result["sections"]
         ctx.memory_meta = {"worldbook_injected": injected_ids, "worldbook_tokens": tokens, "hit_mids": mids}
+        ctx.memory_evidence = {fact_mids[e.id]: e.content for e in kept if e.id in fact_mids}
+        ctx.memory_evidence.update({e.source_ref.rsplit(":", 1)[1]: e.content for e in extra})
     except Exception as exc:
         logger.warning("世界书注入失败，本轮跳过: %s", exc)
         ctx.worldbook_sections = {}
         ctx.memory_meta = {}
+        ctx.memory_evidence = {}
         return
 
     # 统计异常不撤销已经选好的提示词。仅兜底命中时也累计全局注入次数和 token。

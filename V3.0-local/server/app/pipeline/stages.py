@@ -22,7 +22,7 @@ M2 实现:load_history / persona_inject / memory_retrieve / mood_inject / build_
 
 2026-07-07
 变更说明：
-  1. 记忆优化阶段2:run_post_reply_chain 把 score 回流到 ctx.last_score(供 memory 联动 importance)
+  1. 记忆优化阶段2:保留 ctx.last_score，2026-12-31 起记忆只读 memory_votes。
 
 2026-09-07
 变更说明：
@@ -123,6 +123,7 @@ async def stage_memory_retrieve(ctx: MessageContext, redis) -> None:
     ctx.recall_result = result
     ctx.memory_block = coord.render(result)
     ctx.memory_meta = {"hit_mids": result.hit_mids}
+    ctx.memory_evidence = {m.id: m.content for m in result.long_term}
 
 
 async def stage_mood_inject(ctx: MessageContext, redis) -> None:
@@ -213,11 +214,17 @@ async def stage_score(ctx: MessageContext, redis: Redis, *,
     if not ctx.reply_mid or not ctx.reply_text:
         return None
     from score import service as score_service
+    from llm.resolver import resolve_provider_name
     try:
+        # 仅同一对话供应商可重看本轮输入和注入内容，人工回复与不完整投递不归因。
+        same = (not force_positive and resolve_provider_name("score", provider_name) == ctx.provider_name)
+        complete = ctx.delivery is None or ctx.delivery.status == "sent"
         return await score_service.score_reply(
             redis, ctx.object_id, ctx.reply_text, ctx.persona_card, ctx.reply_mid,
             mood_value=mood_value, provider_name=provider_name,
             force_positive=force_positive,
+            user_text=ctx.user_text if same else "",
+            memories=ctx.memory_evidence if same and complete and ctx.system_prompt else {},
         )
     except Exception:
         logger.exception("score stage failed")   # 评分失败不阻塞主流程与记忆编码
@@ -289,6 +296,8 @@ async def _finish_reply(ctx, redis, mood_value, provider, force_positive):
                                   force_positive=force_positive)
         if score:
             ctx.last_score = float(score.get("score", score.get("score_base", -1)))
+            from score.evaluation import evaluation
+            ctx.memory_votes = evaluation(score)["memory"]
         await stage_memory_write(ctx, redis)
         return score
 

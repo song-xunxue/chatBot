@@ -4,7 +4,7 @@
 2. _upsert_fact_dedup 新建带 reason/tags/useful_score;去重合并 reason 取非空/tags 并集/useful_score 取 max
 3. MemoryItem.from_dict 老数据(无新字段)→ 默认值(免迁移兼容)
 4. should_forget 三档:手动 T2 永不 / T1 看 useful_score / T0 看 retain_score;自动档由 useful_score;locked 豁免
-5. on_turn_complete RL:本轮 score>=85 召回记忆 useful_score += δ;<60 -= δ;手动档/锁定不动
+5. on_turn_complete RL:按本轮逐条贡献增减 useful_score，手动档/锁定不动
 6. 批次1止血(2026-11-08):P0-1 每轮评分回流(脱离节拍门控) / P0-2 episodic span 真实 ts+
    摘要吃满 span+extract 去二次截断 / P0-3 core 写 source_mid+上限淘汰+遗忘/删除联动清理
 
@@ -141,8 +141,8 @@ def test_should_forget_auto_tier0_natural_decay():
 
 
 # —— 5. on_turn_complete RL useful_score 增减 ——
-async def test_rl_useful_score_high_score_reinforce(fake_redis, monkeypatch):
-    """本轮 score>=85 → 被召回记忆 useful_score += δ(强化)"""
+async def test_rl_useful_score_helpful_reinforce(fake_redis, monkeypatch):
+    """本轮明确有帮助 → 被召回记忆 useful_score += δ(强化)"""
     c = MemoryCoordinator(redis=fake_redis, llm_provider=None)
     # 预置一条记忆 + 标记为本轮召回
     await c._upsert_fact_dedup("u1", {"content": "用户喜欢动漫", "importance": 0.5,
@@ -153,13 +153,13 @@ async def test_rl_useful_score_high_score_reinforce(fake_redis, monkeypatch):
 
     class FakeCtx:
         object_id = "u1"
-        last_score = 90.0                    # >=85 强化
+        memory_votes = {mid: 1}
         memory_meta = {"hit_mids": [mid]}    # 本轮召回了这条
 
     from core.config import settings
     monkeypatch.setattr(settings, "memory_useful_score_delta", 0.1)
     async with c._lock("u1"):
-        await c._apply_score_to_recalled("u1", FakeCtx(), sign=1)
+        await c._apply_score_to_recalled("u1", FakeCtx())
 
     m = await store.get_long_term(fake_redis, "u1", mid)
     assert abs(m.useful_score - 0.6) < 1e-6   # 0.5 + 0.1
@@ -176,13 +176,13 @@ async def test_rl_useful_score_manual_tier_skipped(fake_redis, monkeypatch):
 
     class FakeCtx:
         object_id = "u1"
-        last_score = 90.0
+        memory_votes = {"mem_manual": 1}
         memory_meta = {"hit_mids": ["mem_manual"]}
 
     from core.config import settings
     monkeypatch.setattr(settings, "memory_useful_score_delta", 0.1)
     async with c._lock("u1"):
-        await c._apply_score_to_recalled("u1", FakeCtx(), sign=1)
+        await c._apply_score_to_recalled("u1", FakeCtx())
 
     m = await store.get_long_term(fake_redis, "u1", "mem_manual")
     assert abs(m.useful_score - 0.5) < 1e-6   # 未动
@@ -223,7 +223,8 @@ async def test_rl_reflux_every_turn_outside_beat(fake_redis, monkeypatch):
 
     class FakeCtx:
         object_id = "u1"
-        last_score = 30.0                     # <60 → 衰减
+        last_score = 98.0                     # 高人设分也不能抵销误用
+        memory_votes = {mid: -1}
         memory_meta = {"hit_mids": [mid]}
         created_ts = 0
         persona_card = None
@@ -235,8 +236,8 @@ async def test_rl_reflux_every_turn_outside_beat(fake_redis, monkeypatch):
     assert abs(m.useful_score - 0.4) < 1e-6   # 0.5 - 0.1(旧版此轮分数不动)
 
 
-async def test_rl_reflux_middle_band_noop(fake_redis, monkeypatch):
-    """P0-1:60<=score<85 中间带 sign=0,回流零操作(分数不动)"""
+async def test_persona_alone_noop(fake_redis, monkeypatch):
+    """仅有人设高分时不更新记忆"""
     c = MemoryCoordinator(redis=fake_redis, llm_provider=None)
     await c._upsert_fact_dedup("u1", {"content": "用户喜欢动漫", "importance": 0.5,
                                       "category": "preference"})
@@ -252,7 +253,7 @@ async def test_rl_reflux_middle_band_noop(fake_redis, monkeypatch):
 
     class FakeCtx:
         object_id = "u1"
-        last_score = 70.0                     # 中间带
+        last_score = 99.0                     # 无独立归因
         memory_meta = {"hit_mids": [mid]}
         created_ts = 0
         persona_card = None
