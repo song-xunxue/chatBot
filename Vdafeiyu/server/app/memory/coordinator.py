@@ -347,10 +347,12 @@ class MemoryCoordinator:
             _pc = getattr(ctx, "persona_card", None)
             user_alias = (_pc.user_alias if _pc else "") or ""
             threshold = settings.memory_episodic_summarize_threshold
-            turn_count = await store.get_turn_count(self.redis, oid)
+            span = getattr(ctx, "memory_span", None)
+            turn_count = ctx.turn_index if span is not None else await store.get_turn_count(self.redis, oid)
             if (settings.memory_episodic_enable and threshold > 0 and turn_count > 0
                     and turn_count % threshold == 0):
-                recent = await store.get_working_span(self.redis, oid, threshold)
+                recent = (span[-2 * threshold:] if span is not None
+                          else await store.get_working_span(self.redis, oid, threshold))
                 summary = await encoder.summarize(recent, self.llm, model, user_alias=user_alias)
                 if summary:
                     # 2026-11-08 P0-2 修正 B2:span ts 用窗口首尾消息的真实 ts(原版两端都填
@@ -383,7 +385,8 @@ class MemoryCoordinator:
             extract_n = settings.memory_longterm_extract_threshold
             if (settings.memory_longterm_enable and extract_n > 0
                     and turn_count > 0 and turn_count % extract_n == 0):
-                recent = await store.get_working_span(self.redis, oid, extract_n)
+                recent = (span[-2 * extract_n:] if span is not None
+                          else await store.get_working_span(self.redis, oid, extract_n))
                 facts = await encoder.extract_facts_batch(recent, self.llm, model, user_alias=user_alias)
                 if facts:
                     # 2026-07-07 优化3:评分联动 importance(本轮高分 +0.1 强化/低分 -0.1 弱化新 facts)
@@ -405,18 +408,18 @@ class MemoryCoordinator:
                                     await self._upsert_core_fact(oid, {**f, "content": item.content}, source_mid=item.id)
             # 2026-07-07 拟人化:自动学用户称呼(每轮扫 working span,用户自报"叫我X"则更新 persona.user_alias)
             try:
-                await self._learn_user_alias(oid)
+                await self._learn_user_alias(oid, span)
             except Exception as e:
                 logger.warning("learn_user_alias failed: %s", e)
         except Exception as e:
             logger.exception("memory on_turn_complete failed: %s", e)
 
-    async def _learn_user_alias(self, oid: str) -> None:
+    async def _learn_user_alias(self, oid: str, span=None) -> None:
         """2026-07-07 拟人化:扫描最近 working 消息,若用户自报称呼则更新 persona.user_alias(最新覆盖)。
         正则免 LLM(memory/user_alias.py);无命中不更新。误匹配由面板手动编辑兜底。"""
         from memory.user_alias import learn_user_alias_from_messages
         from persona import store as persona_store
-        recent = await store.get_working_span(self.redis, oid, 6)   # 最近 6 条够(轻量)
+        recent = span[-12:] if span is not None else await store.get_working_span(self.redis, oid, 6)
         alias = learn_user_alias_from_messages(recent)
         if not alias:
             return

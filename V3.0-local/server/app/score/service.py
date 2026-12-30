@@ -44,6 +44,7 @@ import logging
 import time
 
 from redis.asyncio import Redis
+from redis.exceptions import WatchError
 
 from llm.base import Message
 from llm.resolver import resolve_provider, resolve_provider_name
@@ -139,35 +140,43 @@ async def score_reply(redis: Redis, object_id: str, reply_text: str,
     source='manual' score=100(管理员亲手回复=黄金标准,同 correction 待遇);LLM 四元组照算
     (仅展示/健康度用);LLM 评分失败(返 None)时正样本仍单独收集(黄金标准不依赖 LLM 可用性)。"""
     from mood import service as mood_service
-    from storage import chat_store
+    from score.quad import compute_quad
 
     result = await _llm_score(reply_text, persona_card, provider_name, model)
+    quad = None
     if result is not None:
         score_base, reason = result
-        # 评分时刻 mood(mood_bias 补偿依据;优先用调用方传入的 ctx.mood_value,避免重复读)
         mood = mood_value if mood_value is not None else await mood_service.get_mood(redis, object_id)
-        mood_bias = await mood_service.bias_for(redis, mood)   # list_kinds+compute_mood_bias 收口(架构 #5)
-        # 写 score 四元组(chat_store.set_score 算 score=clamp(base+bias))
-        quad = await chat_store.set_score(redis, mid,
-                                          score_base=score_base, mood_value=mood, mood_bias=mood_bias)
-        # 额外存 score_reason 到消息 Hash(面板展示用,非四元组字段)
-        if reason:
-            await redis.hset(f"mychat:msg:{mid}", "score_reason", reason)
-        quad["score_reason"] = reason
-        if force_positive:
-            if (reply_text or "").strip() not in _PLACEHOLDER_TEXTS:
-                await _collect_sample(redis, object_id, "positive", mid, reply_text, 100, source="manual")
-        else:
-            # 正/负样本归类收集(驱动 reverse_infer;neutral 不收集)
-            kind = classify(quad["score"])
-            if kind in ("positive", "negative"):
-                await _collect_sample(redis, object_id, kind, mid, reply_text, quad["score"])
-        return quad
-    # LLM 评分失败:force_positive 仍收正样本(手动回复是既成事实的黄金样本,不依赖 LLM;
-    # 占位文本除外——[语音]/[图片]对反推无价值)
-    if force_positive and (reply_text or "").strip() not in _PLACEHOLDER_TEXTS:
-        await _collect_sample(redis, object_id, "positive", mid, reply_text, 100, source="manual")
-    return None
+        mood_bias = await mood_service.bias_for(redis, mood)
+        quad = compute_quad(score_base, mood, mood_bias)
+        quad["score_reason"] = reason or ""
+    manual = force_positive and (reply_text or "").strip() not in _PLACEHOLDER_TEXTS
+    if not quad and not manual:
+        return None
+
+    # LLM 返回时，面板可能已经改分或删除了原消息。连同样本在同一事务中提交。
+    key = f"mychat:msg:{mid}"
+    async with redis.pipeline() as pipe:
+        try:
+            await pipe.watch(key)
+            msg = await pipe.hgetall(key)
+            if (not msg or msg.get("object_id") != object_id or msg.get("score_manual") == "1"
+                    or msg.get("status") in ("deleted", "recalled")):
+                return None
+            pipe.multi()
+            if quad:
+                pipe.hset(key, mapping=quad)
+            if manual:
+                _queue_sample(pipe, object_id, "positive", mid, reply_text, 100, "manual")
+            elif not force_positive and quad:
+                kind = classify(quad["score"])
+                if kind in ("positive", "negative"):
+                    _queue_sample(pipe, object_id, kind, mid, reply_text, quad["score"], "dialog")
+            await pipe.execute()
+        except WatchError:
+            logger.info("评分期间消息有变更，跳过本次回写")
+            return None
+    return quad
 
 
 async def _collect_sample(redis: Redis, object_id: str, kind: str,
@@ -177,13 +186,17 @@ async def _collect_sample(redis: Redis, object_id: str, kind: str,
     source(2026-07-07):样本来源标记 dialog(真实对话)/roleplay(训练剧本),写入 payload,
     供 reverse_infer 按 source 区分对待(真实对话权威,剧本参考)——修 score 队列
     roleplay/live 共池无 source 区分的已存在污染。"""
+    pipe = redis.pipeline()
+    _queue_sample(pipe, object_id, kind, mid, text, score, source)
+    await pipe.execute()
+
+
+def _queue_sample(pipe, object_id: str, kind: str, mid: str, text: str, score: int, source: str) -> None:
     key = (_K_POS if kind == "positive" else _K_NEG).format(oid=object_id)
     payload = json.dumps({"mid": mid, "text": text, "score": score,
                           "ts": _now_ms(), "source": source}, ensure_ascii=False)
-    pipe = redis.pipeline()
     pipe.lpush(key, payload)                                   # 新样本在前
     pipe.ltrim(key, 0, settings.score_sample_keep - 1)         # 裁剪保留最近 N 条
-    await pipe.execute()
 
 
 # ================ 手动改分 / 取分(Web 面板 M7 调,M3 先建接口)================
@@ -228,8 +241,7 @@ async def manual_set_score(redis: Redis, mid: str, score_base: int,
             mood_bias = await mood_service.bias_for(redis, mood_value)   # 收口(架构 #5)
     quad = await chat_store.set_score(redis, mid,
                                       score_base=score_base, mood_value=mood_value, mood_bias=mood_bias,
-                                      score_note=score_note)
-    await redis.hset(f"mychat:msg:{mid}", "score_manual", "1")   # 标记手动覆盖(面板区分)
+                                      score_note=score_note, manual=True)
     quad["score_manual"] = "1"
     # —— 样本同步:按新 score 重新归类(手动打分同样驱动反推;清旧防残留)——
     orig_text = msg.get("content", "")

@@ -274,7 +274,7 @@ async def append_message_batch(redis: Redis, object_id: str, *, items: list[dict
 
 async def get_history(redis: Redis, object_id: str, *,
                       max_blocks: int | None = None,
-                      max_messages: int | None = None) -> list[Message]:
+                      max_messages: int | None = None, through_mid: str = "") -> list[Message]:
     """LLM 上下文:取最近 max_blocks 个 block 的最近 max_messages 条消息(时间正序),转 Message。
     只读真实聊天键(mychat:msg:*),绝不读 roleplay 隔离键;软删/撤回消息过滤。"""
     max_blocks = settings.chat_history_max_blocks if max_blocks is None else max_blocks
@@ -295,6 +295,12 @@ async def get_history(redis: Redis, object_id: str, *,
         all_mids.extend(group)
     if not all_mids:
         return []
+    if through_mid:
+        # 评分完成时可能已有更新的回合。锚点已删除或移出窗口时不能退回最新消息。
+        try:
+            all_mids = all_mids[:all_mids.index(through_mid) + 1]
+        except ValueError:
+            return []
     # pipeline 批量取消息详情
     pipe = redis.pipeline()
     for mid in all_mids:
@@ -302,7 +308,7 @@ async def get_history(redis: Redis, object_id: str, *,
     raws = await pipe.execute()
     # 过滤软删/撤回
     items = [r for r in raws if r and r.get("status", "active") not in ("deleted", "recalled")]
-    if not items:
+    if not items or (through_mid and items[-1]["mid"] != through_mid):
         return []
     # 按 ts 排序,取最近 max_messages 条
     items.sort(key=lambda d: int(d.get("ts", 0) or 0))
@@ -552,7 +558,7 @@ async def delete_object_history(redis: Redis, object_id: str) -> dict:
 
 async def set_score(redis: Redis, mid: str, *,
                     score_base: int, mood_value: float, mood_bias: float,
-                    score_note: str | None = None) -> dict:
+                    score_note: str | None = None, manual: bool = False) -> dict:
     """写入 score 四元组(score 由 score.quad.compute_quad 计算,公式收口于彼,架构 #2)。
     score_note(可选,2026-07-07):评分批注,非 None 时一并写入。返回完整四元组。消息不存在返 {}。"""
     if not await redis.exists(_msg_key(mid)):
@@ -560,6 +566,8 @@ async def set_score(redis: Redis, mid: str, *,
     from score.quad import compute_quad   # 公式唯一来源;lazy import 避免 storage↔score 导入环
     quad = compute_quad(score_base, mood_value, mood_bias)
     mapping = dict(quad)
+    if manual:
+        mapping["score_manual"] = "1"
     if score_note is not None:
         mapping["score_note"] = score_note
     await redis.hset(_msg_key(mid), mapping=mapping)

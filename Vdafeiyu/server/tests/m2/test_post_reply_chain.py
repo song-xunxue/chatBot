@@ -21,14 +21,13 @@ async def test_chain_save_ai_and_proxy_shared(fake_redis, monkeypatch):
     score_a = await run_post_reply_chain(ctx_a, fake_redis,
                                           reply_sender="ai", reply_source="live",
                                           score_mood_value=ctx_a.mood_value,
-                                          score_provider=ctx_a.provider_name, await_memory=False)
+                                          score_provider=ctx_a.provider_name)
     # proxy 代答(takeover 路径:sender=proxy, source=proxy, 显式 ts 同 block 递增, memory sync)
     ctx_p = MessageContext(object_id="u2", user_text="在吗", reply_text="在的~")
     score_p = await run_post_reply_chain(ctx_p, fake_redis,
                                           reply_sender="proxy", reply_source="proxy",
                                           user_ts=1000, reply_ts=1001,
-                                          score_mood_value=None, score_provider="",
-                                          await_memory=True)
+                                          score_mood_value=None, score_provider="")
 
     msg1 = await chat_store.list_messages(fake_redis, "u1")
     msg2 = await chat_store.list_messages(fake_redis, "u2")
@@ -49,6 +48,6 @@ async def test_chain_proxy_ts_continuity(fake_redis, monkeypatch):
     ctx = MessageContext(object_id="u1", user_text="x", reply_text="y")
     await run_post_reply_chain(ctx, fake_redis, reply_sender="proxy", reply_source="proxy",
                                 user_ts=5000, reply_ts=5001,
-                                score_mood_value=None, await_memory=True)
+                                score_mood_value=None)
     msgs = await chat_store.list_messages(fake_redis, "u1")
     assert int(msgs[0]["ts"]) == 5000 and int(msgs[1]["ts"]) == 5001

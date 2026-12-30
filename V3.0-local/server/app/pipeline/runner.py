@@ -3,7 +3,7 @@
 流式入口 run_stream:
   on_message_in → load_history → persona_inject → memory_retrieve → mood_inject
   → on_before_llm → llm_stream(边产边推) → on_after_llm → on_message_out
-  → 投递并确认 QQ 正文 → save → 评分与记忆 → mood_update
+  → 投递并确认 QQ 正文 → save → 提交后台评分与记忆 → mood_update
 
 V2.0 适配(M2):mood 融入架构后 stage_mood_inject/stage_mood_update 作为独立阶段
 (非插件钩子)。bus 未初始化时跳过插件钩子,保持降级兼容。
@@ -45,7 +45,7 @@ async def _run_turn(ctx: MessageContext) -> AsyncIterator[str]:
     顺序:
       on_message_in → ①取历史 → ②人设注入 → ②.5记忆检索 → ②.6心情注入
       → on_before_llm → ③流式调 LLM(边产边推) → on_after_llm
-      → on_message_out → QQ 计划执行 → ④存历史 → 评分和记忆编码
+      → on_message_out → QQ 计划执行 → ④存历史 → 后台评分和记忆编码
     QQ 和 DSH 调用方均须耗尽生成器，QQ 不得在外层补发。
     插件钩子(M6 加载插件后才生效):on_message_in(STOP 丢弃)/on_before_llm(STOP 跳过 LLM)/
       on_after_llm(仅 LLM 真实产出时触发;STOP 跳过回复增强)/on_message_out(置于 save 前)。
@@ -93,6 +93,6 @@ async def _run_turn(ctx: MessageContext) -> AsyncIterator[str]:
                                reply_sender="ai", reply_source="live",
                                score_mood_value=ctx.mood_value,
                                score_provider=ctx.provider_name,
-                               await_memory=False)
+                               background=True)
     if ctx.reply_text:
         await stage_mood_update(ctx, redis)

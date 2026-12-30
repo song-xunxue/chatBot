@@ -11,6 +11,7 @@ stage_score / pipeline 评分接入单测:run_stream 全链路后 ai 回复被�
 import storage.redis_client as redis_client
 from pipeline.context import MessageContext
 from pipeline.runner import run_stream
+from pipeline.turns import drain_background
 from mood import service as mood_service
 from score import service as score_service
 from core.config import settings
@@ -34,6 +35,7 @@ async def test_stage_score_scores_ai_reply(fake_redis, make_provider, monkeypatc
     ctx = MessageContext(object_id="u1", user_text="你好")
     async for _ in run_stream(ctx):
         pass
+    await drain_background()
     assert ctx.reply_mid                                # stage_save 填了 ai mid
     got = await score_service.get_score(fake_redis, ctx.reply_mid)
     assert got["score_base"] == 88
@@ -52,6 +54,7 @@ async def test_stage_score_disabled_skips(fake_redis, make_provider, monkeypatch
     ctx = MessageContext(object_id="u1", user_text="你好")
     async for _ in run_stream(ctx):
         pass
+    await drain_background()
     got = await score_service.get_score(fake_redis, ctx.reply_mid)
     assert got["score"] is None                         # 评分关,未打分
 
@@ -67,6 +70,7 @@ async def test_stage_score_llm_garbage_no_block(fake_redis, make_provider, monke
     ctx = MessageContext(object_id="u1", user_text="你好")
     async for _ in run_stream(ctx):
         pass
+    await drain_background()
     assert ctx.reply_text == "mock-reply"               # 主回复不受影响
     got = await score_service.get_score(fake_redis, ctx.reply_mid)
     assert got["score"] is None                         # 评分失败降级,无分

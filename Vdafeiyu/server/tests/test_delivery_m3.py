@@ -50,6 +50,38 @@ async def test_proactive_rejection_has_no_proxy(live, fake_redis):
     assert not result["delivered"] and not result["proxy_mid"] and result["status"] == "failed"
 
 
+async def test_score_waits_for_delivery_but_does_not_block_next_turn(live, fake_redis, monkeypatch):
+    scoring, release = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def score(ctx, *args, **kwargs):
+        order.append("score")
+        scoring.set()
+        await release.wait()
+        return {"score": 91}
+
+    async def send(*args, **kwargs):
+        order.append("send")
+        return {"delivered": True}
+
+    monkeypatch.setattr(stages, "stage_score", score)
+    live.send_text = send
+    first = await start("1", "一")
+    try:
+        await asyncio.wait_for(scoring.wait(), 2)
+        await asyncio.wait_for(asyncio.shield(first), 2)
+        assert order == ["send", "score"]
+        await asyncio.wait_for(await start("1", "二"), 2)
+        assert order.count("send") == 2
+    finally:
+        release.set()
+        await first
+    await turns.drain_background()
+    rows = await chat_store.list_messages(fake_redis, "1")
+    assert [r["content"] for r in rows] == ["一", "答复", "二", "答复"]
+    assert rows[0]["turn_id"] == rows[1]["turn_id"] != rows[2]["turn_id"] == rows[3]["turn_id"]
+
+
 async def test_same_object_waits_others_run(live, fake_redis, monkeypatch):
     sending, release = asyncio.Event(), asyncio.Event()
     reads = {}
@@ -187,6 +219,35 @@ async def test_sticker_inside_text_partial(live, fake_redis, monkeypatch, tmp_pa
     assert action.await_count == 3
 
 
+@pytest.mark.parametrize("manual", [True, False])
+async def test_late_score_does_not_overwrite_manual_or_restore_deleted(fake_redis, monkeypatch, manual):
+    from score import service
+
+    mid = await chat_store.append_message(fake_redis, "1", sender="ai", content="原文")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args):
+        entered.set()
+        await release.wait()
+        return 100, "迟到的评分"
+
+    monkeypatch.setattr(service, "_llm_score", delayed)
+    job = asyncio.create_task(service.score_reply(fake_redis, "1", "原文", None, mid, mood_value=0.5))
+    await asyncio.wait_for(entered.wait(), 2)
+    if manual:
+        await service.manual_set_score(fake_redis, mid, 10)
+    else:
+        await chat_store.hard_delete_message(fake_redis, mid)
+    release.set()
+    assert await job is None
+    row = await chat_store.get_message(fake_redis, mid)
+    if manual:
+        assert row["score_base"] == "10" and row["score_manual"] == "1"
+    else:
+        assert row is None
+    assert not await service.list_samples(fake_redis, "1", "positive")
+
+
 async def test_channel_notification_queued_while_owner_waits(live, fake_redis, monkeypatch):
     import json
     from channel import service
@@ -223,6 +284,73 @@ async def test_timeout_self_report_never_becomes_manual(fake_redis, monkeypatch,
     await ws_client._handle_manual_sent({**report, "message_id": "502",
                                          "message": [{"type": "text", "data": {"text": "手动补充"}}]})
     takeover.record_manual_reply.assert_awaited_once()
+
+
+async def test_pending_memory_uses_original_turn(live, fake_redis, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(runner, "stage_memory_retrieve", AsyncMock())
+    scored, release = asyncio.Event(), asyncio.Event()
+    snapshots = []
+
+    async def delayed(ctx, *args, **kwargs):
+        scored.set()
+        await release.wait()
+        return {"score": 90 if ctx.user_text == "一" else 50}
+
+    async def encode(ctx):
+        snapshots.append((ctx.turn_index, ctx.last_score, [m.content for m in ctx.memory_span]))
+
+    coord = SimpleNamespace(on_turn_complete=encode)
+    monkeypatch.setattr("memory.coordinator.get_memory_coordinator", AsyncMock(return_value=coord))
+    monkeypatch.setattr(stages, "stage_score", delayed)
+    await (await start("1", "一"))
+    await asyncio.wait_for(scored.wait(), 2)
+    await asyncio.wait_for(await start("1", "二"), 2)
+    release.set()
+    await turns.drain_background()
+    assert snapshots == [(1, 90, ["一", "答复"]), (2, 50, ["一", "答复", "二", "答复"])]
+
+
+async def test_cancel_waiter_releases_object_and_shutdown_drains(live, fake_redis, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def never_done(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(stages, "stage_score", never_done)
+    async with turns.serial_turn("1"):
+        waiter = await start("1", "取消")
+        while "1" in ws_client._debounce:
+            await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    await asyncio.wait_for(await start("1", "继续"), 2)
+    await asyncio.wait_for(entered.wait(), 2)
+    await turns.drain_background(timeout=0)
+    assert not turns.busy("1") and not turns._BG_TASKS
+    assert [m.content for m in await chat_store.get_history(fake_redis, "1")] == ["继续", "答复"]
+
+
+async def test_deleted_during_score_skips_memory(live, fake_redis, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(runner, "stage_memory_retrieve", AsyncMock())
+    coord = SimpleNamespace(on_turn_complete=AsyncMock())
+    monkeypatch.setattr("memory.coordinator.get_memory_coordinator", AsyncMock(return_value=coord))
+
+    async def deleted(ctx, *args, **kwargs):
+        await chat_store.hard_delete_message(fake_redis, ctx.reply_mid)
+        return None
+
+    monkeypatch.setattr(stages, "stage_score", deleted)
+    await (await start("1", "测试删除"))
+    await turns.drain_background()
+    coord.on_turn_complete.assert_not_awaited()
 
 
 async def test_held_message_enters_merged_turn_once(live, fake_redis, monkeypatch):

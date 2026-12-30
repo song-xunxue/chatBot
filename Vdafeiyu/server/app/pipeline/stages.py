@@ -50,6 +50,7 @@ M2 实现:load_history / persona_inject / memory_retrieve / mood_inject / build_
      stage_build_messages 的锚点拼装是通用逻辑,两栈都带(sections 为空时输出逐字不变)
 """
 from typing import AsyncIterator
+from weakref import WeakValueDictionary
 import asyncio
 import logging
 import time
@@ -57,6 +58,7 @@ import time
 from redis.asyncio import Redis
 
 from pipeline.context import MessageContext
+from pipeline.turns import run_background
 from llm.base import Message
 from llm.registry import get_provider
 from storage import chat_store
@@ -64,8 +66,8 @@ from core.config import settings
 
 logger = logging.getLogger(__name__)
 
-# 在途后台记忆编码任务强引用集合:防止 asyncio.create_task 的 Task 被 GC 在完成前取消
-_BG_TASKS: set[asyncio.Task] = set()
+# 后台评分和记忆编码按对象保序，锁随等待任务一起释放。
+_workers: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 async def stage_load_history(ctx: MessageContext, redis: Redis) -> None:
@@ -188,6 +190,13 @@ async def stage_save(ctx: MessageContext, redis: Redis, *,
     ctx.reply_mid = await chat_store.append_message(redis, ctx.object_id,
                                                     sender=reply_sender, content=ctx.reply_text,
                                                     source=reply_source, ts=r_ts, turn_id=ctx.turn_id, **meta)
+    if settings.memory_enabled:
+        # 只在前台确定本轮节拍，记忆正文在慢评分后按 reply_mid 重新截取。
+        from memory import store
+        try:
+            ctx.turn_index = await store.get_turn_count(redis, ctx.object_id)
+        except Exception:
+            logger.exception("记忆轮次读取失败，跳过本轮周期性提取")
 
 
 async def stage_score(ctx: MessageContext, redis: Redis, *,
@@ -256,56 +265,46 @@ async def stage_mood_update(ctx: MessageContext, redis) -> None:
         await service.apply_emotion(redis, ctx.object_id, ctx.reply_text)
 
 
-async def stage_memory_write(ctx: MessageContext, redis: Redis, *,
-                              await_memory: bool = False) -> None:
-    """阶段⑤:记忆编码,触发 coordinator.on_turn_complete(Episodic 摘要/反思 + Long-term 事实抽取)。
-    memory_enabled=False 跳过。await_memory=False(默认,pipeline):fire-and-forget 后台 task,不阻塞回复 yield;
-    True(takeover):同步 await,等编码完再进入下发。软失败(_safe_on_turn 或同步 try 吞,不阻塞)。"""
+async def stage_memory_write(ctx: MessageContext, redis: Redis) -> None:
+    """在本回合评分结束后编码，评分失败仍允许编码。"""
     if not settings.memory_enabled:
         return
     from memory.coordinator import get_memory_coordinator
-    coord = await get_memory_coordinator()
-    if await_memory:
-        try:
-            await coord.on_turn_complete(ctx)
-        except Exception:
-            logger.exception("memory on_turn_complete failed")
-    else:
-        task = asyncio.create_task(_safe_on_turn(coord, ctx))
-        _BG_TASKS.add(task)                          # 持强引用,防 GC 提前取消
-        task.add_done_callback(_BG_TASKS.discard)    # 完成后自动移除,避免集合无限增长
-
-
-async def _safe_on_turn(coord, ctx) -> None:
-    """包装 on_turn_complete,吞掉所有异常避免未捕获告警"""
     try:
+        span = 2 * max(6, settings.memory_episodic_summarize_threshold, settings.memory_longterm_extract_threshold)
+        ctx.memory_span = await chat_store.get_history(redis, ctx.object_id, max_messages=span,
+                                                       through_mid=ctx.reply_mid)
+        if not ctx.memory_span:
+            return
+        coord = await get_memory_coordinator()
         await coord.on_turn_complete(ctx)
     except Exception:
-        logger.exception("memory write failed")
+        logger.exception("memory on_turn_complete failed")
+
+
+async def _finish_reply(ctx, redis, mood_value, provider, force_positive):
+    # 与前台对象锁独立，慢评分不阻塞下一轮读取已确认的历史。
+    async with _workers.setdefault(ctx.object_id, asyncio.Lock()):
+        score = await stage_score(ctx, redis, mood_value=mood_value, provider_name=provider,
+                                  force_positive=force_positive)
+        if score:
+            ctx.last_score = float(score.get("score", score.get("score_base", -1)))
+        await stage_memory_write(ctx, redis)
+        return score
 
 
 async def run_post_reply_chain(ctx: MessageContext, redis: Redis, *,
-                                reply_sender: str = "ai", reply_source: str = "live",
-                                user_ts: int | None = None, reply_ts: int | None = None,
-                                score_mood_value: float | None = None,
-                                score_provider: str = "",
-                                await_memory: bool = False,
-                                force_positive: bool = False) -> dict | None:
-    """统一回合后副作用链(架构 #1,pipeline 与 takeover 共用):stage_save → stage_score → stage_memory_write。
-    消除此前 run_stream 与 resolve_and_deliver 两套手撸编排(save/score/memory 顺序 + 软/硬失败发散、
-    append_message ts+1 时序两处手撸)。顺序不变量:score 需 stage_save 写入的 ctx.reply_mid;memory 需 ctx.reply_text。
-    save 硬(落库是回合契约);score/memory 软(各自 try 吞,不阻塞)。返回 score 四元组(或 None)。
-    force_positive(2026-09-07):手动回复链路(takeover.record_manual_reply)样本恒正 source='manual'。
-    mood_update 不在此链——pipeline 在 save 前(后接 ON_MESSAGE_OUT 钩子,可能改 reply_text)、
-    takeover 在 memory 后,时序语义不同且与 reply_text 修改耦合,各调用方按既有时机调 stage_mood_update。"""
+                               reply_sender: str = "ai", reply_source: str = "live",
+                               user_ts: int | None = None, reply_ts: int | None = None,
+                               score_mood_value: float | None = None, score_provider: str = "",
+                               background: bool = False, force_positive: bool = False) -> dict | None:
+    """同步写入有效历史。线上后台评分再编码，直接调用可等待结果。"""
     await stage_save(ctx, redis, reply_sender=reply_sender, reply_source=reply_source,
                      user_ts=user_ts, reply_ts=reply_ts)
-    if not ctx.reply_mid:
+    if not ctx.reply_mid or not (settings.score_enabled or settings.memory_enabled):
         return None
-    score = await stage_score(ctx, redis, mood_value=score_mood_value, provider_name=score_provider,
-                              force_positive=force_positive)
-    if score and isinstance(score, dict):
-        # 2026-07-07 优化3:评分回流,供 memory extract 联动 importance(高分强化/低分弱化)
-        ctx.last_score = float(score.get("score", score.get("score_base", -1)))
-    await stage_memory_write(ctx, redis, await_memory=await_memory)
-    return score
+    job = _finish_reply(ctx, redis, score_mood_value, score_provider, force_positive)
+    if not background:
+        return await job
+    run_background(job, f"post-reply-{ctx.turn_id}")
+    return None
