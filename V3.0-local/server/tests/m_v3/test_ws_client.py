@@ -2,7 +2,7 @@
 OneBot 入站 WS 单测(V3.0 M-V3-2,2026-08-16):
 1. _extract_content:array/string 两格式(文本+图片 url)
 2. self_id 过滤:非接管号事件直接忽略(不触 redis)
-3. 防抖合并→pipeline→adapter 下发 全链路(伪造 run_stream)
+3. 防抖合并→pipeline→adapter 下发 全链路(伪造模型输出)
 4. call_action:未连接抛 RuntimeError
 5. message_sent 手动回复(2026-09-07):自己发送去重/手动触发记录/群聊忽略/语音占位/竞态等待
 
@@ -97,33 +97,24 @@ async def test_handle_event_filters_other_self_id(monkeypatch):
     await ws_client._handle_event(_evt_array(self_id=3682822273))   # 非接管号:安全忽略
 
 
-async def test_debounce_merge_and_deliver(monkeypatch):
+async def test_debounce_merge_and_deliver(monkeypatch, fake_redis):
     """防抖合并→pipeline→adapter 下发全链路:连发 3 条合并为一次 pipeline 调用,回复经 adapter 发出"""
     from onebot import ws_client
     monkeypatch.setattr(settings, "onebot_self_id", "999")
     monkeypatch.setattr(settings, "input_debounce_sec", 0.05)
 
-    # redis:takeover 关闭(is_enabled False)
-    class _FakeStore:
-        async def is_enabled(self, redis, oid):
-            return False
-    monkeypatch.setattr("storage.takeover_store", _FakeStore(), raising=False)   # 子模块非 __init__ 导出
-
-    async def fake_get_redis():
-        class _R:
-            pass
-        return _R()
-    monkeypatch.setattr("storage.redis_client.get_redis", fake_get_redis)
-
-    # pipeline 替身:记录 user_text,产回复(async generator:run_stream 被 async for 消费)
+    # 保留真实管道和收尾，替换模型推理。
+    monkeypatch.setattr("storage.redis_client._redis", fake_redis)
     captured = []
 
-    async def fake_run_stream(ctx):
+    async def generate(ctx, redis):
         captured.append(ctx.user_text)
-        ctx.reply_text = f"收到:{ctx.user_text}"
-        yield ""   # 至少一个 yield 才是 async generator(async for 可消费)
+        return f"收到:{ctx.user_text}"
 
-    monkeypatch.setattr("onebot.ws_client.run_stream", fake_run_stream)   # 顶部 import,绑在 ws_client 命名空间
+    monkeypatch.setattr("pipeline.runner.stage_tool_loop", generate)
+    monkeypatch.setattr("pipeline.runner.get_event_bus", lambda: None)
+    monkeypatch.setattr(settings, "memory_enabled", False)
+    monkeypatch.setattr(settings, "score_enabled", False)
 
     # adapter 替身:记录下发
     sent = []
@@ -131,6 +122,7 @@ async def test_debounce_merge_and_deliver(monkeypatch):
     class _FakeAdapter:
         async def send_text(self, oid, content, *, msg_id="", msg_seq=1, human_authored=False):
             sent.append((oid, content, msg_id))
+            return {"delivered": True}
 
     import adapter as adapter_mod
     monkeypatch.setattr(adapter_mod, "_current", _FakeAdapter())   # 单例注入,跳过工厂
@@ -139,7 +131,7 @@ async def test_debounce_merge_and_deliver(monkeypatch):
     await ws_client._schedule_debounce("111", "早", [], "m1")
     await ws_client._schedule_debounce("111", "中", [], "m2")
     await ws_client._schedule_debounce("111", "晚", [], "m3")
-    await asyncio.sleep(0.4)   # 等 flush(0.05 防抖+pipeline 即时)
+    await asyncio.wait_for(ws_client._debounce["111"]["task"], 2)
 
     assert len(captured) == 1                          # 合并为一次 pipeline
     assert "早" in captured[0] and "晚" in captured[0]  # 三条都进

@@ -53,6 +53,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from core.config import settings
 from pipeline.context import MessageContext
 from pipeline.runner import run_stream
+from pipeline.turns import busy, serial_turn
 
 logger = logging.getLogger(__name__)
 
@@ -220,11 +221,21 @@ async def shutdown() -> None:
         _ws = None
 
 
+async def drain_events(timeout: float = 5.0) -> None:
+    """停服时先收尾入站任务，防止关闭后仍有新评分入队。"""
+    if _EVENT_TASKS:
+        _, pending = await asyncio.wait(list(_EVENT_TASKS), timeout=timeout)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    _debounce.clear()
+
+
 def _on_event_task_done(task: asyncio.Task) -> None:
     """message_sent 异步分发任务完成回调:移出强引用集 + 记录未捕获异常。"""
     _EVENT_TASKS.discard(task)
     if not task.cancelled() and task.exception():
-        logger.error("message_sent 处理任务异常", exc_info=task.exception())
+        logger.error("OneBot 入站任务异常", exc_info=task.exception())
 
 
 @router.websocket("/ws")
@@ -343,20 +354,30 @@ async def _handle_event(data: dict) -> None:
     # AI 静默判定(2026-09-13 队列删减重构):静默模式(面板开关)或手动静默期内
     # (手动回复后 TTL 窗口)→ 用户消息直录历史,不触发 LLM——管理员手动回复主场,
     # 手动 message_sent 落库后与之自然相邻成对;窗口过/开关关则恢复自动回复
-    from storage import takeover_store, chat_store
+    from storage import takeover_store
     from storage.redis_client import get_redis
     redis = await get_redis()
     if await takeover_store.is_enabled(redis, user_id) or \
             await takeover_store.is_silenced(redis, user_id):
-        # 表情包/图片走真描述 token(下载+vision+入库,训练上下文语义完整);失败回退占位
-        qtext = await _content_or_media_token(data, text, media)
-        if qtext:
-            await chat_store.append_message(redis, user_id, sender="user",
-                                            content=qtext, source="live",
-                                            ts=int(time.time() * 1000))
-            logger.info("静默中:用户消息直录(不进 LLM) user=%s", user_id)
+        # 前一轮可能正在等 WS 回执，接收循环不能内联等待同一把锁。
+        job = _record_silent(redis, user_id, data, text, media)
+        if busy(user_id):
+            task = asyncio.create_task(job)
+            _EVENT_TASKS.add(task)
+            task.add_done_callback(_on_event_task_done)
+        else:
+            await job
         return
     await _schedule_debounce(user_id, text, media, msg_id)
+
+
+async def _record_silent(redis, user_id: str, data: dict, text: str, media: list[dict]) -> None:
+    from storage import chat_store
+    async with serial_turn(user_id):
+        qtext = await _content_or_media_token(data, text, media)
+        if qtext:
+            await chat_store.append_message(redis, user_id, sender="user", content=qtext, source="live")
+            logger.info("静默中:用户消息直录(不进 LLM) user=%s", user_id)
 
 
 async def _confirm_own_send(msg_id: str) -> bool:
@@ -530,7 +551,10 @@ async def _schedule_debounce(user_id: str, text: str, media: list[dict], msg_id:
             state["msg_id"] = msg_id   # 用最新 msg_id
             if state["task"] is not None:
                 state["task"].cancel()
-        state["task"] = asyncio.create_task(_flush(user_id))
+        task = asyncio.create_task(_flush(user_id))
+        state["task"] = task
+        _EVENT_TASKS.add(task)
+        task.add_done_callback(_on_event_task_done)
 
 
 async def _flush(user_id: str) -> None:
@@ -543,14 +567,21 @@ async def _flush(user_id: str) -> None:
         state = _debounce.pop(user_id, None)
     if not state:
         return
+    # 先取出本批次，再排队。后续防抖只能取消尚未取走的批次。
+    async with serial_turn(user_id):
+        await _process_batch(user_id, state)
+
+
+async def _process_batch(user_id: str, state: dict) -> None:
+    from storage import chat_store, takeover_store
+    from storage.redis_client import get_redis
+    redis = await get_redis()
     parts: list[str] = [t for t in state["texts"] if t]
     if state["media"]:
         # 2026-09-15 表情包入库:image/mface → ingest(下载+vision 描述+存库)→ 语义 token;
         # vision 总开关关时不描述,给 [图片] 占位(消息不丢)。纯表情包消息由此不再被丢弃。
         if settings.multimodal_vision_enable:
             from storage import sticker_store
-            from storage.redis_client import get_redis
-            redis = await get_redis()
             for m in state["media"][:3]:
                 parts.append(await sticker_store.ingest(
                     redis, m.get("url", ""), summary=m.get("summary", "")))
@@ -559,9 +590,12 @@ async def _flush(user_id: str) -> None:
     combined = "\n".join(parts)
     if not combined:
         return
+    # 排队或防抖期间可能已经切到人工接管。
+    if await takeover_store.is_enabled(redis, user_id) or await takeover_store.is_silenced(redis, user_id):
+        await chat_store.append_message(redis, user_id, sender="user", content=combined, source="live")
+        return
     ctx = MessageContext(object_id=user_id, user_text=combined,
-                         created_ts=int(time.time() * 1000))
-    ctx.qq_msg_id = state["msg_id"]   # continuous_send 插件分段门控用(onebot 下 msg_seq 被忽略)
+                         created_ts=int(time.time() * 1000), qq_msg_id=state["msg_id"])
     logger.info("pipeline 处理开始(onebot) user=%s 输入长度=%d", user_id, len(combined))
     try:
         async for _token in run_stream(ctx):

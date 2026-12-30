@@ -220,7 +220,9 @@ class ProactiveReplyPlugin(Plugin):
 
     async def on_tick(self, ctx):
         try:
-            await self._maybe_proactive(ctx.object_id)
+            from pipeline.turns import serial_turn
+            async with serial_turn(ctx.object_id):
+                await self._maybe_proactive(ctx.object_id)
         except Exception:
             logger.exception("proactive_reply 处理异常 oid=%s(软失败,忽略本轮)", ctx.object_id)
         return HookResult.CONTINUE

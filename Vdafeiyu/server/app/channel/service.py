@@ -45,6 +45,7 @@ from redis.exceptions import WatchError
 
 from channel import ledger, policy
 from channel.policy import ChannelError
+from pipeline.turns import busy, run_background, serial_turn
 
 from core.config import settings
 
@@ -58,7 +59,6 @@ OID_PREFIX = "dsh-"
 _SID_MAX = 200
 _START_TS = time.time()
 _sticker_line = re.compile(r"^[ \t]*\[表情包[:：][^\]]{1,40}\][ \t]*\r?\n?", re.M)
-_locks: dict[str, asyncio.Lock] = {}
 
 
 def _now() -> int:
@@ -312,7 +312,7 @@ async def handle_inbound(redis, session_id: str, text: str, *, title: str = "",
     if task_id and not tid:
         raise ChannelError("任务号不能为空白")
     oid = session_oid(sid)
-    async with _locks.setdefault(oid, asyncio.Lock()):
+    async with serial_turn(oid):
         nonce = uuid.uuid4().hex
         if tid:
             rec, claimed = await ledger.claim(redis, tid, sid, nonce, _now())
@@ -440,9 +440,19 @@ async def report_task_result(redis, task_id: str, text: str, *, ok: bool = True,
     rec, won = await ledger.finish(redis, tid, sid, ok, text.strip()[:limit], reply[:limit], _now(),
                                    notify, nonce, turns)
     if won and notify:
-        sent = await _notify_owner(redis, rec)
-        rec = await ledger.note_notification(redis, tid, "sent" if sent else "unknown")
+        owner = settings.channel_owner_qq.strip()
+        if busy(owner):
+            # QQ 工具可能仍在等待本次回执。先结束回调，再排队通知，避免双向等待。
+            run_background(_finish_notification(redis, rec, owner), f"channel-notify-{tid}")
+        else:
+            rec = await _finish_notification(redis, rec, owner)
     return ledger.view(rec, _now()) if rec else None
+
+
+async def _finish_notification(redis, rec: dict, owner: str) -> dict:
+    async with serial_turn(owner):
+        sent = await _notify_owner(redis, rec)
+        return await ledger.note_notification(redis, rec["id"], "sent" if sent else "unknown")
 
 
 async def _notify_owner(redis, rec: dict) -> bool:

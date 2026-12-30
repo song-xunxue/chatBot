@@ -18,6 +18,7 @@ V2.0 适配(M2):mood 融入架构后 stage_mood_inject/stage_mood_update 作为�
 from typing import AsyncIterator
 
 from pipeline.context import MessageContext
+from pipeline.turns import serial_turn
 from pipeline.stages import (
     stage_load_history, stage_persona_inject, stage_memory_retrieve,
     stage_mood_inject, stage_llm_stream, stage_tool_loop, stage_mood_update,
@@ -31,6 +32,13 @@ from plugins.base import (
 
 
 async def run_stream(ctx: MessageContext) -> AsyncIterator[str]:
+    """同一对象下一轮读历史前，上一轮必须完成投递和写入。"""
+    async with serial_turn(ctx.object_id):
+        async for token in _run_turn(ctx):
+            yield token
+
+
+async def _run_turn(ctx: MessageContext) -> AsyncIterator[str]:
     """流式执行管道:产出 token 异步生成器。
 
     顺序:
@@ -56,6 +64,9 @@ async def run_stream(ctx: MessageContext) -> AsyncIterator[str]:
     await stage_mood_inject(ctx, redis)
     # on_before_llm:prompt 拼装后、调 LLM 前;STOP 则跳过 LLM(插件可自产 ctx.reply_text)
     skip_llm = bus is not None and await bus.fire(ON_BEFORE_LLM, ctx) == HookResult.STOP
+    if skip_llm and ctx.plugin_meta.get("held") and not ctx.reply_text:
+        # reply_enhance 已将输入放入 Redis 缓冲，等凑齐后随合并回合记录一次。
+        return
     # ③调 LLM:有注册工具走 tool-loop(M5,function calling 调工具→再推理),否则流式 stream
     full_reply: list[str] = []
     if not skip_llm:

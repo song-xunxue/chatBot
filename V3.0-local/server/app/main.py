@@ -237,6 +237,10 @@ async def lifespan(app: FastAPI):
             await t
         except asyncio.CancelledError:
             pass
+    from onebot.ws_client import drain_events
+    from pipeline.turns import drain_background
+    await drain_events()
+    await drain_background()
     if mcp_servers:
         await mcp_client.close_all()
     if star_loader is not None:
