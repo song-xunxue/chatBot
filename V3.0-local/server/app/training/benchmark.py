@@ -5,7 +5,7 @@
 的人设契合基线差,为后续 LoRA 微调提供对照基准(微调前后同法盲测)。
 
 设计要点:
-  - 上下文取自 chat_store 真实历史(最近 N 条 user 消息,各自携带其前文);
+  - 上下文取自 chat_store 的最近 N 个真实输入回合，与离线留出集分开使用;
   - system_prompt 用**静态人设渲染**(render_system_prompt,含输出契约),
     不注记忆/心情——隔离变量,只测"人设契合"维度;
   - 裁判走 score_service._llm_score(评审 prompt 与线上评分完全一致,
@@ -19,6 +19,7 @@ import logging
 from llm.base import Message
 from llm.registry import get_provider
 from storage import chat_store
+from training.turns import iter_turns
 
 logger = logging.getLogger(__name__)
 
@@ -28,24 +29,23 @@ _SAMPLE_TEXT_MAX = 120    # 返回样本的文本截断(面板展示用)
 
 
 async def _collect_contexts(redis, oid: str, n: int) -> list[dict]:
-    """从真实历史取最近 n 条 user 消息及其前文(转 Message,过滤已删/撤回)"""
-    msgs = await chat_store.list_messages(redis, oid, limit=800)
-    contexts: list[dict] = []
-    history: list[Message] = []
-    for m in msgs:
-        if m.get("status") in ("deleted", "recalled"):
-            continue
-        sender = m.get("sender", "")
-        content = m.get("content", "") or ""
-        if not content:
-            continue
-        if sender == "user":
-            contexts.append({"history": list(history), "user_text": content})
-            history.append(Message(role="user", content=content))
-        else:
-            history.append(Message(role=chat_store._SENDER_TO_ROLE.get(sender, "assistant"),
-                                   content=content))
-        history = history[-_HISTORY_WINDOW:]
+    """在线盲测按回合取最近上下文，隔开会话段及主动消息，保留末尾未答的用户输入。"""
+    contexts = []
+    for block in await chat_store.list_blocks(redis, oid, limit=0):
+        messages = await chat_store.list_messages(redis, oid, block_id=block["block_id"], limit=0)
+        history = []
+        current = []
+        for turn in iter_turns(messages):
+            if turn.reset or not turn.question:
+                history = []
+                continue
+            current.append({"history": history, "user_text": turn.question})
+            if turn.original:
+                history = (history + [Message(role="user", content=turn.question),
+                                      Message(role="assistant", content=turn.original)])[-_HISTORY_WINDOW:]
+        contexts = current + contexts
+        if len(contexts) >= n:
+            break
     return contexts[-n:]
 
 

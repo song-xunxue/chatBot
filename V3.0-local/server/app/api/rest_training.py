@@ -37,11 +37,9 @@ async def benchmark(oid: str, body: dict = Body(default={})):
 
 @router.post("/training/{oid}/export", dependencies=[Depends(verify_token)])
 async def export_data(oid: str, body: dict = Body(default={})):
-    """训练数据导出。body: {min_score?=85}。产出 LLaMA-Factory 格式:
-    qingxun_sft_*.jsonl(pos/manual/correction/roleplay)+ qingxun_dpo_*.jsonl(纠正偏好对),
-    写入 server/data/training/(容器挂卷,可 docker cp 取出)。返回统计。"""
+    """按会话段导出隔离的训练集与测试集。顶层 files 仅含训练集，manifest 用于本地回放。"""
     try:
-        min_score = int(body.get("min_score") or 85)
+        min_score = int(body.get("min_score", 85))
     except (TypeError, ValueError):
         min_score = 85
     redis = await get_redis()

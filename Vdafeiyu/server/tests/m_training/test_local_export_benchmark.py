@@ -12,6 +12,7 @@
      原生失败回退 OpenAI 兼容路径+/no_think 注入、开关关闭走原路径
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -284,20 +285,18 @@ async def test_export_training_data(tmp_path, fake_redis, monkeypatch):
     await _seed_chat(fake_redis)
 
     r = await export_mod.export_training_data(fake_redis, "10001", min_score=85)
-    # 统计:pos=1 manual=1 correction=1 roleplay=1 dpo_pairs=1
-    assert r["by_source"]["pos"] == 1
-    assert r["by_source"]["manual"] == 1
-    assert r["by_source"]["correction"] == 1
-    assert r["by_source"]["roleplay"] == 1
-    assert r["by_source"]["dpo_pairs"] == 1
-    assert r["sft"] == 4 and r["dpo"] == 1
+    # 两个独立会话段各分入一侧，跨两侧核对旧四类样本格式。
+    assert r["sft"] and r["test"]["sft"]
+    source = {k: n + r["test"]["by_source"][k] for k, n in r["by_source"].items()}
+    assert source["pos"] == 1
+    assert source["manual"] == 1
+    assert source["correction"] == 1
+    assert source["roleplay"] == 1
+    assert source["dpo_pairs"] == 1
+    assert r["sft"] + r["test"]["sft"] == 4 and r["dpo"] + r["test"]["dpo"] == 1
 
-    sft_file = [p for p in tmp_path.iterdir() if "sft" in p.name][0]
-    dpo_file = [p for p in tmp_path.iterdir() if "dpo" in p.name][0]
-    sft = [json.loads(x) for x in sft_file.read_text(encoding="utf-8").splitlines()]
-    dpo = [json.loads(x) for x in dpo_file.read_text(encoding="utf-8").splitlines()]
-
-    # alpaca 结构 + system 含人设
+    sft = [json.loads(x) for p in (r["files"][0], r["test_files"][0]) for x in Path(p).read_text("utf-8").splitlines()]
+    dpo = [json.loads(x) for p in (r["files"][1], r["test_files"][1]) for x in Path(p).read_text("utf-8").splitlines()]
     outputs = {it["output"] for it in sft}
     assert outputs == {"早上好呀~今天也要元气满满", "想吃火锅~", "嗯嗯~夫君想聊什么呀", "剧本高分回复~"}
     assert all(it["system"] and "输出契约" in it["system"] for it in sft)
@@ -345,7 +344,7 @@ async def test_export_burst_merge(tmp_path, fake_redis, monkeypatch):
     # 三连发=1 条 + 单条=1 条;占位-only 的回复单元不成样本
     assert r["by_source"]["manual"] == 2
 
-    sft_file = [p for p in tmp_path.iterdir() if "sft" in p.name][0]
+    sft_file = Path(r["files"][0])
     sft = [json.loads(x) for x in sft_file.read_text(encoding="utf-8").splitlines()]
     by_inst = {it["instruction"]: it for it in sft}
     # 三连发合并成一条,保持顺序
@@ -374,12 +373,12 @@ async def test_export_burst_correction(tmp_path, fake_redis, monkeypatch):
     assert r["by_source"]["correction"] == 1
     assert r["by_source"]["manual"] == 0            # burst 整单元归 correction(manual 部分并入)
     assert r["dpo"] == 1
-    dpo_file = [p for p in tmp_path.iterdir() if "dpo" in p.name][0]
+    dpo_file = Path(r["files"][1])
     dpo = [json.loads(x) for x in dpo_file.read_text(encoding="utf-8").splitlines()]
     # chosen=合并纠正版 / rejected=合并原版
     assert dpo[0]["chosen"]["value"] == "嗯?\n夫君想我了吗~"
     assert dpo[0]["rejected"]["value"] == "嗯?\n请问有什么可以帮您?"
-    sft_file = [p for p in tmp_path.iterdir() if "sft" in p.name][0]
+    sft_file = Path(r["files"][0])
     sft = [json.loads(x) for x in sft_file.read_text(encoding="utf-8").splitlines()]
     assert sft[0]["output"] == "嗯?\n夫君想我了吗~"
 

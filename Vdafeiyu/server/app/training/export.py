@@ -1,186 +1,177 @@
-"""
-训练数据导出管线(前置工作 B1,2026-09-12)
-把 V3.0 评分系统沉淀的对话资产导出为 LLaMA-Factory 训练格式,供后续
-QLoRA SFT + DPO(人设微调进参数,详见 docs/04 调研报告)。
-
-数据来源与格式:
-  - SFT 集(alpaca JSONL,含 system + history 多轮字段):
-      chosen 回复 = ① score ≥ min_score 的 ai 回复(pos 样本口径)
-                  ② source=manual 手动回复(管理员黄金示范)
-                  ③ corrected 纠正文本(管理员理想回复,黄金标准)
-                  ④ roleplay 训练剧本中 score ≥ min_score 的 assistant 条目
-  - DPO 偏好对(LLaMA-Factory sharegpt 偏好格式):
-      correction 消息天然产出同上下文偏好对——
-      chosen = corrected(理想回复) / rejected = 原 content(被纠正回复)
-  - system = render_system_prompt(persona) 静态人设(含输出契约;不含记忆/心情动态)
-
-输出:server/data/training/qingxun_{sft|dpo}_{yyyyMMdd_HHmmss}.jsonl + latest 统计。
-
-日期: 2026-09-12
-
-2026-09-15
-变更说明：
-    1. 连发合并(burst merge):连续多条 ai/proxy 消息(无 user 间隔)视为一个回复单元,
-       "\n" 合并成一条样本——贴合分段发送(多气泡=换行分段)的人设风格;原逐条逻辑下
-       burst 只有首条能成样本(126 手动→56 样本的损失主因),其余气泡连 history 都进不了。
-       correction 混入 burst 时:merged 用纠正文本,DPO 对 chosen/rejected 均为合并版
-       (同上下文整回复对比);混入 live ai 时任一条达 min_score 即整单元入选(pos 口径)。
-    2. 占位过滤:合并后输出全为纯媒体占位([图片]等)的手动回复不作样本(对齐
-       score.service._PLACEHOLDER_TEXTS 的不入队规则,原版导出会把占位文本当训练目标)
-"""
+"""LLaMA-Factory 数据导出。2026-12-31 按完整回合清洗、隔离训练和回放，保留来源索引。"""
+import asyncio
 import json
-import logging
 import time
+from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from core.config import PROJECT_ROOT
+from score.evaluation import evaluation
 from storage import chat_store
+from training.replay import FILES, digest, normalized
+from training.turns import iter_turns
 
-logger = logging.getLogger(__name__)
-
-_MAX_HISTORY_PAIRS = 10      # 每条样本携带的最大前文轮数(控序列长度,QLoRA cutoff 2048 内)
-
-# 纯媒体占位(与 score.service._PLACEHOLDER_TEXTS 同步):占位-only 的回复单元不入 SFT
-_PLACEHOLDER_TEXTS = {"[语音]", "[图片]", "[表情]", "[转发]", "[文件]", "[视频]", "[非文本消息]"}
+SOURCES = ("pos", "manual", "correction", "roleplay")
 
 
 def _training_dir() -> Path:
-    """训练数据目录(项目根/server/data/training,懒建;容器内即挂卷的 /app/server/data)"""
-    d = PROJECT_ROOT / "server" / "data" / "training"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    path = PROJECT_ROOT / "server" / "data" / "training"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
-def _write_jsonl(path: Path, items: list[dict]) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        for it in items:
-            f.write(json.dumps(it, ensure_ascii=False) + "\n")
+def _write_jsonl(path: Path, items) -> None:
+    with path.open("x", encoding="utf-8") as stream:
+        for item in items:
+            stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+
+def _preference(sample: dict, rejected: str) -> dict:
+    conversations = [{"from": "system", "value": sample["system"]}]
+    for question, answer in sample["history"]:
+        conversations.extend([{"from": "human", "value": question}, {"from": "gpt", "value": answer}])
+    conversations.append({"from": "human", "value": sample["instruction"]})
+    return {"conversations": conversations,
+            "chosen": {"from": "gpt", "value": sample["output"]},
+            "rejected": {"from": "gpt", "value": rejected}}
+
+
+async def _collect(redis, oid, prompt, threshold, skipped, proactive):
+    """逐段读取完整索引。不可用的段读取失败时中止，避免发布缺失剧本的快照。"""
+    seen = set()
+    records = []
+    for roleplay in (False, True):
+        list_blocks = chat_store.list_roleplay_blocks if roleplay else chat_store.list_blocks
+        list_messages = chat_store.list_roleplay if roleplay else chat_store.list_messages
+        for block in reversed(await list_blocks(redis, oid, limit=0)):
+            bid = block["block_id"]
+            if block["object_id"] != oid:
+                raise ValueError("会话段与导出对象不匹配")
+            messages = await list_messages(redis, oid, block_id=bid, limit=0)
+            if any(m["object_id"] != oid or m["block_id"] != bid for m in messages):
+                raise ValueError("消息与导出对象或会话段不匹配")
+            history = []
+            for turn in iter_turns(messages, roleplay=roleplay, skipped=skipped, proactive=proactive):
+                if turn.reset:
+                    history = []
+                    continue
+                kind = turn.classify(threshold, roleplay) if turn.answers else "unanswered"
+                if kind not in SOURCES:
+                    skipped[kind] += 1
+                    history = []
+                    continue
+                question, chosen = turn.question, turn.chosen
+                rejected = turn.original if kind == "correction" else ""
+                key = (kind, normalized(question), normalized(chosen), normalized(rejected))
+                if key in seen:
+                    skipped["duplicate"] += 1
+                    history = []
+                    continue
+                seen.add(key)
+                sample = {"instruction": question, "input": "", "output": chosen, "system": prompt,
+                          "history": history}
+                meta = {"id": turn.answers[0]["mid"], "block_id": bid, "turn_id": turn.turn_id, "source": kind,
+                        "inputs": [m["mid"] for m in turn.users], "replies": [m["mid"] for m in turn.answers],
+                        "delivery": [m.get("delivery_status") or None for m in turn.answers],
+                        "evaluation": [evaluation(m) for m in turn.answers]}
+                records.append((meta, sample, rejected))
+                history = (history + [[question, chosen]])[-10:]
+    return records
+
+
+def _holdout(records) -> set[str]:
+    """会话段按相同输入、回合编号连通分组。按来源估算两成留出量。"""
+    parent = {}
+    owners = {}
+
+    def root(block):
+        while parent[block] != block:
+            parent[block] = parent[parent[block]]
+            block = parent[block]
+        return block
+
+    for meta, sample, _ in records:
+        bid = meta["block_id"]
+        parent.setdefault(bid, bid)
+        for key in (("input", normalized(sample["instruction"])), ("turn", meta["turn_id"])):
+            other = owners.setdefault(key, bid)
+            a, b = root(bid), root(other)
+            parent[max(a, b)] = min(a, b)
+    groups = {}
+    totals = Counter()
+    for meta, _, _ in records:
+        group = root(meta["block_id"])
+        groups.setdefault(group, Counter())[meta["source"]] += 1
+        totals[meta["source"]] += 1
+    if len(groups) < 2:
+        return set()
+
+    # 整组优先。按来源控制样本量，避免少数超长会话占掉大部分训练数据。
+    budget = Counter({kind: min(n - 1, max(1, round(n * 0.2))) for kind, n in totals.items()})
+    ordered = sorted(groups, key=lambda group: (-groups[group].total(), group))
+    chosen = set()
+    for group in ordered:
+        if groups[group] <= budget:
+            chosen.add(group)
+            budget.subtract(groups[group])
+    if not chosen:
+        # 小数据集可能没有任何组落在预算内，选择最接近目标的完整组。
+        target = max(1, round(len(records) * 0.2))
+        chosen.add(min(groups, key=lambda g: (abs(groups[g].total() - target), groups[g].total(), g)))
+    return {bid for bid in parent if root(bid) in chosen}
+
+
+def _write_split(folder, records):
+    folder.mkdir()
+    pairs = []
+    index = []
+    counts = dict.fromkeys(SOURCES, 0)
+    for meta, sample, rejected in records:
+        counts[meta["source"]] += 1
+        if rejected:
+            pairs.append(_preference(sample, rejected))
+        index.append({**meta, "sft_row": len(index) + 1, "dpo_row": len(pairs) if rejected else None})
+    _write_jsonl(folder / "sft.jsonl", (s for _, s, _ in records))
+    _write_jsonl(folder / "dpo.jsonl", pairs)
+    counts["dpo_pairs"] = len(pairs)
+    return index, {"sft": len(index), "dpo": len(pairs), "by_source": counts}
 
 
 async def export_training_data(redis, oid: str, *, min_score: int = 85) -> dict:
-    """导出该会话的 SFT 集 + DPO 偏好对(LLaMA-Factory 格式 JSONL)。
-    返回 {sft, dpo, by_source, files}。"""
+    """导出单对象快照。files 和顶层统计仅包含训练集，测试集单列。"""
     from takeover.service import _resolve_persona
     from persona.renderer import render_system_prompt
 
     min_score = max(0, min(100, int(min_score)))
-    card = await _resolve_persona(redis, oid)
-    system_prompt = render_system_prompt(card)
+    prompt = render_system_prompt(await _resolve_persona(redis, oid))
+    skipped, proactive = Counter(), []
+    records = await _collect(redis, oid, prompt, min_score, skipped, proactive)
+    return await asyncio.to_thread(_publish, _training_dir(), oid, min_score, records, skipped, proactive)
 
-    sft: list[dict] = []
-    dpo: list[dict] = []
-    by_source = {"pos": 0, "manual": 0, "correction": 0, "roleplay": 0, "dpo_pairs": 0}
 
-    def _sft_item(kind: str, user_text: str, output: str, history: list[list[str]]):
-        by_source[kind] = by_source.get(kind, 0) + 1
-        sft.append({"instruction": user_text, "input": "", "output": output,
-                    "system": system_prompt, "history": history[-_MAX_HISTORY_PAIRS:]})
-
-    def _dpo_item(user_text: str, chosen: str, rejected: str, history: list[list[str]]):
-        by_source["dpo_pairs"] += 1
-        convs = [{"from": "system", "value": system_prompt}]
-        for u, a in history[-_MAX_HISTORY_PAIRS:]:
-            convs.append({"from": "human", "value": u})
-            convs.append({"from": "gpt", "value": a})
-        convs.append({"from": "human", "value": user_text})
-        dpo.append({"conversations": convs,
-                    "chosen": {"from": "gpt", "value": chosen},
-                    "rejected": {"from": "gpt", "value": rejected}})
-
-    def _score_of(m: dict) -> int | None:
-        raw = m.get("score", "")
-        if raw in ("", None):
-            return None
-        try:
-            return int(float(raw))
-        except (TypeError, ValueError):
-            return None
-
-    # —— live 真实对话:SFT(pos/manual/correction) + DPO(correction 对) ——
-    # 连发合并(2026-09-15):burst 缓冲连续 ai/proxy 消息,遇下一条 user 或结尾 flush
-    msgs = await chat_store.list_messages(redis, oid, limit=2000)
-    history: list[list[str]] = []
-    state = {"pending_user": ""}       # 闭包可变(nonlocal 替代;flush 函数读写)
-    burst: list[dict] = []             # [{content, corrected, source, score}]
-
-    def _flush_burst() -> None:
-        """结算一个回复单元:定 kind → 收样本/偏好对 → 前文滚动。"""
-        if not burst:
-            return
-        parts_out = [(b["corrected"] or b["content"]) for b in burst]
-        merged = "\n".join(p for p in parts_out if p)
-        pending = state["pending_user"]
-        if merged and pending:
-            any_corrected = any(b["corrected"] for b in burst)
-            all_manual = all(b["source"] == "manual" for b in burst)
-            if any_corrected:
-                kind = "correction"
-                # DPO 对:chosen=合并纠正版 / rejected=合并原版(同上下文整回复对比)
-                rejected = "\n".join(b["content"] for b in burst if b["content"])
-                _dpo_item(pending, merged, rejected, history)
-            elif all_manual:
-                kind = "manual"
-            else:
-                # 混入 live ai:任一条达 min_score 即整单元入选(回复单元整体评价)
-                kind = ("pos" if any(b["score"] is not None and b["score"] >= min_score
-                                     for b in burst) else "")
-            # 占位-only 的回复单元不作训练目标([图片]等对风格学习无价值),前文照常滚动
-            if kind and not all(p.strip() in _PLACEHOLDER_TEXTS for p in parts_out if p.strip()):
-                _sft_item(kind, pending, merged, history)
-            # 前文滚动用合并后整单元(多气泡=一条多行 assistant 回合,与 LLM 上下文形态一致)
-            history.append([pending, merged])
-            state["pending_user"] = ""
-        burst.clear()
-
-    for m in msgs:
-        if m.get("status") in ("deleted", "recalled"):
-            continue
-        sender = m.get("sender", "")
-        content = (m.get("content", "") or "").strip()
-        if not content:
-            continue
-        if sender == "user":
-            _flush_burst()
-            state["pending_user"] = content
-            continue
-        if sender not in ("ai", "proxy"):
-            continue
-        burst.append({"content": content,
-                      "corrected": (m.get("corrected", "") or "").strip(),
-                      "source": m.get("source", ""),
-                      "score": _score_of(m)})
-    _flush_burst()   # 尾部 burst(对话以回复收尾且无人再追问的场景)
-
-    # —— roleplay 训练剧本:assistant 高分条目入 SFT ——
-    try:
-        blocks = await chat_store.list_roleplay_blocks(redis, oid)
-        for b in blocks:
-            rmsgs = await chat_store.list_roleplay(redis, oid, block_id=b.get("block_id", ""))
-            rp_history: list[list[str]] = []
-            rp_user = ""
-            for m in rmsgs:
-                role = m.get("role", "")
-                content = (m.get("content", "") or "").strip()
-                if not content or role == "system":
-                    continue   # 旁白不入训练(同 roleplay_extract 铁律)
-                if role == "user":
-                    rp_user = content
-                    continue
-                sc = _score_of(m)
-                if rp_user and sc is not None and sc >= min_score:
-                    _sft_item("roleplay", rp_user, content, rp_history)
-                if rp_user:
-                    rp_history.append([rp_user, content])
-                    rp_user = ""
-    except Exception:
-        logger.exception("roleplay 训练样本导出失败 oid=%s(不影响 live 部分产物)", oid)
-
-    # —— 写文件 ——
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    sft_path = _training_dir() / f"qingxun_sft_{stamp}.jsonl"
-    dpo_path = _training_dir() / f"qingxun_dpo_{stamp}.jsonl"
-    _write_jsonl(sft_path, sft)
-    _write_jsonl(dpo_path, dpo)
-    return {"sft": len(sft), "dpo": len(dpo), "by_source": by_source,
-            "files": [str(sft_path), str(dpo_path)],
-            "min_score": min_score, "oid": oid}
+def _publish(base: Path, oid: str, min_score: int, records, skipped, proactive) -> dict:
+    """文件编码与校验移出服务事件循环。"""
+    held = _holdout(records)
+    train = [r for r in records if r[0]["block_id"] not in held]
+    test = [r for r in records if r[0]["block_id"] in held]
+    output = base / (time.strftime("%Y%m%d_%H%M%S_") + uuid4().hex[:12])
+    # 同卷暂存，所有文件写完后一次重命名，避免并发覆盖和半成品。
+    with TemporaryDirectory(dir=base, prefix=".export-") as temp:
+        work = Path(temp) / "snapshot"
+        work.mkdir()
+        train_index, stats = _write_split(work / "train", train)
+        test_index, test_stats = _write_split(work / "test", test)
+        _write_jsonl(work / "test" / "inputs.jsonl",
+                     ({"id": meta["id"], "system": s["system"], "history": s["history"],
+                       "instruction": s["instruction"]} for meta, s, _ in test))
+        manifest = {"schema": 1, "min_score": min_score, "train": train_index, "test": test_index,
+                    "proactive": proactive, "skipped": dict(skipped),
+                    "sha256": {name: digest(work / name) for name in FILES}}
+        (work / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        work.rename(output)
+    return {**stats, "test": test_stats, "oid": oid, "min_score": min_score, "proactive": len(proactive),
+            "skipped": dict(skipped), "manifest": str(output / "manifest.json"),
+            "files": [str(output / "train" / name) for name in ("sft.jsonl", "dpo.jsonl")],
+            "test_files": [str(output / "test" / name) for name in ("sft.jsonl", "dpo.jsonl", "inputs.jsonl")]}

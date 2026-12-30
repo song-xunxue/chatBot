@@ -209,9 +209,10 @@ async def append_message(redis: Redis, object_id: str, *,
                          delivery_status: str = "", delivery_parts: str = "") -> str:
     """追加消息到当前 open block,生成全局 UUID mid,返回 mid。
     ai/proxy 消息的 score 四元组由调用方后续用 set_score 补(M3),此处留空。"""
+    ordered = bool(turn_id) or not ts
     ts = ts or _now_ms()
     block = await open_or_get_block(redis, object_id, source=source, ts=ts)
-    if turn_id and ts <= int(block["end_ts"]) and await redis.zcard(_msgs_key(block["block_id"])):
+    if ordered and ts <= int(block["end_ts"]) and await redis.zcard(_msgs_key(block["block_id"])):
         # 新回合在同一毫秒完成时，不能让 ZSet 按随机 mid 排乱顺序。
         ts = max(ts, int(block["end_ts"]) + 1)
     block_id = block["block_id"]
@@ -255,7 +256,7 @@ async def has_history(redis: Redis, object_id: str) -> bool:
 
 async def append_message_batch(redis: Redis, object_id: str, *, items: list[dict]) -> list[str]:
     """批量追加(连发场景:user 连发或代答连发),同一 open block,返回 mid 列表。
-    items 每项为 {sender, content, rich?, source?, ts?}。"""
+    连同 turn_id、delivery_status 和 delivery_parts 透传回合元数据。"""
     mids: list[str] = []
     for item in items:
         mid = await append_message(
@@ -265,6 +266,9 @@ async def append_message_batch(redis: Redis, object_id: str, *, items: list[dict
             rich=item.get("rich", ""),
             source=item.get("source", "live"),
             ts=item.get("ts", 0),
+            turn_id=item.get("turn_id", ""),
+            delivery_status=item.get("delivery_status", ""),
+            delivery_parts=item.get("delivery_parts", ""),
         )
         mids.append(mid)
     return mids
@@ -643,9 +647,12 @@ async def append_roleplay_message(redis: Redis, object_id: str, *,
     score_base(可选,2026-07-05,assistant 角色回复评分):非 None 时写 msg.score_base/score
     (roleplay 不走心情,score 直接=score_base)+ 按 classify 阈值联动 score 正/负样本队列(驱动反推,
     与 live 评分机制一致;reverse_infer 只读队列故零改动)。"""
+    ordered = not ts
     ts = ts or _now_ms()
     block = await _rp_open_or_get_block(redis, object_id)
     block_id = block["block_id"]
+    if ordered and ts <= int(block["end_ts"]) and await redis.zcard(_rp_msgs_key(block_id)):
+        ts = int(block["end_ts"]) + 1
     mid = _gen_id("rp_")
     msg: dict = {
         "mid": mid,
@@ -664,7 +671,7 @@ async def append_roleplay_message(redis: Redis, object_id: str, *,
     pipe = redis.pipeline()
     pipe.hset(_rp_msg_key(mid), mapping=msg)
     pipe.zadd(_rp_msgs_key(block_id), {mid: ts})
-    pipe.hset(_rp_block_key(block_id), "end_ts", ts)
+    pipe.hset(_rp_block_key(block_id), "end_ts", max(ts, int(block["end_ts"])))
     await pipe.execute()
     # 联动反推样本队列(仅 assistant 评分才有反推意义;软失败不阻塞录入)
     if score_base is not None and role == "assistant":
