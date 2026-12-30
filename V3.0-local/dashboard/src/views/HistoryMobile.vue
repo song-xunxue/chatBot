@@ -19,6 +19,7 @@ import {
   listRoleplay, addRoleplay, setRoleplayScore, deleteRoleplay, extractRoleplay,
   newRoleplaySession, deleteRoleplaySession, listPersonas,
 } from '@/api'
+import ReplyEvaluation from '@/components/ReplyEvaluation.vue'
 import { useObject } from '@/composables/useObject'
 
 const message = useMessage()
@@ -94,7 +95,7 @@ function relTs(ts: any): string {
 function senderLabel(m: any): string {
   const s = m.source === 'roleplay' ? m.role : m.sender
   if (s === 'user' && userAlias.value) return userAlias.value
-  if (s === 'proxy') return m.source === 'manual' ? '手动' : '代答'
+  if (s === 'proxy') return m.source === 'manual' ? '手动' : '主动消息'
   return s || '—'
 }
 // 评分样本来源标签(反推权威度:纠/手>真>剧);dialog(真实对话)不打标签保持简洁
@@ -384,8 +385,9 @@ onUnmounted(() => { stopPoll(); window.removeEventListener('visibilitychange', o
               <n-tag v-if="m.status && m.status !== 'active'" size="tiny">{{ m.status }}</n-tag>
             </div>
             <div class="m-content">{{ m.content }}</div>
+            <ReplyEvaluation v-if="m.evaluation" :value="m.evaluation" />
             <div v-if="m.score_note" class="m-note">批注:{{ m.score_note }}</div>
-            <div v-if="m.corrected" class="m-corrected">纠正回复(正样本 {{ m.corrected_score ?? 100 }}分):{{ m.corrected }}</div>
+            <div v-if="m.corrected" class="m-corrected">纠正回复（{{ m.corrected_score ?? 100 }} 分）{{ m.corrected }}</div>
             <n-space v-if="m.status !== 'deleted'" :size="6" align="center" style="margin-top:4px">
               <n-button size="small" type="info" ghost @click="openNote(m.mid, m.score_note)">批注</n-button>
               <n-button v-if="m.sender === 'ai' || m.sender === 'proxy'" size="small" type="primary" ghost
@@ -550,12 +552,12 @@ onUnmounted(() => { stopPoll(); window.removeEventListener('visibilitychange', o
                  placeholder="例:语气自然但稍跑题;『夫君你可真行』其实是撒娇不是夸奖" />
         <span class="m-hint">纠正回复(更符合人设的理想回复,可选)</span>
         <n-input v-model:value="scoreModalCorrected" type="textarea" :autosize="{ minRows: 3, maxRows: 6 }"
-                 placeholder="例:换成角色口吻的理想说法。将作为正样本(最高权威)进人设反推;原回复保留不动" />
+                 placeholder="填写更符合角色口吻的回复，原文会保留" />
         <n-space align="center" :size="8">
           <span class="m-hint">纠正分数(纠正版有多理想,默认 100)</span>
           <n-input-number v-model:value="scoreModalCorrectedScore" :min="0" :max="100" size="small" style="width:110px" />
         </n-space>
-        <span class="m-hint">用法:原回复打低分(负样本,应避免)+ 填纠正回复(正样本,应学习),双样本驱动反推;QQ 已发的消息不重发</span>
+        <span class="m-hint">完整应答可用原文和纠正稿生成偏好对。主动消息与投递不完整的消息仅留记录。改分不会重发。</span>
       </n-space>
       <template #action>
         <n-button size="large" @click="scoreModalShow = false">取消</n-button>

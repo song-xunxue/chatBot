@@ -8,7 +8,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { NCard, NSpace, NButton, NTag, NSpin, NEmpty, NInput, NInputNumber, NModal,
          NSelect, NCollapse, NCollapseItem, useMessage } from 'naive-ui'
-import { getSystemConfig, reloadSystem, resetAllData, benchmarkPersona, exportTraining } from '@/api'
+import { getSystemConfig, reloadSystem, resetAllData, benchmarkPersona } from '@/api'
+import TrainingExport from '@/components/TrainingExport.vue'
 import { useObject } from '@/composables/useObject'
 
 const message = useMessage()
@@ -44,22 +45,6 @@ async function runBenchmark() {
     message.success(`盲测完成:${r.a.provider} 均 ${r.a.avg ?? '—'} vs ${r.b.provider} 均 ${r.b.avg ?? '—'}`)
   } catch (e: any) { message.error('' + e) }
   finally { benchRunning.value = false }
-}
-
-// —— 训练数据导出(训练前置 B1)——
-const exportMinScore = ref(85)
-const exporting = ref(false)
-const exportResult = ref<any>(null)
-
-async function doExport() {
-  if (!oid.value || oid.value === 'default') { message.warning('oid 未绑定真实会话'); return }
-  exporting.value = true
-  try {
-    const r = await exportTraining(oid.value, { min_score: exportMinScore.value })
-    exportResult.value = r
-    message.success(`已导出:SFT ${r.sft} 条 + DPO ${r.dpo} 对`)
-  } catch (e: any) { message.error('' + e) }
-  finally { exporting.value = false }
 }
 
 async function load() {
@@ -167,28 +152,7 @@ onMounted(async () => { await ensureOid(); await load() })
       </n-space>
     </n-card>
 
-    <!-- 训练前置:训练数据导出(B1)——SFT + DPO(LLaMA-Factory 格式) -->
-    <n-card title="训练数据导出(训练前置)">
-      <n-space vertical size="medium">
-        <n-space align="center">
-          <span style="font-size:13px">SFT 入选最低分</span>
-          <n-input-number v-model:value="exportMinScore" :min="0" :max="100" size="small" style="width:100px" />
-          <n-button type="primary" size="small" :loading="exporting" @click="doExport">导出训练数据</n-button>
-        </n-space>
-        <span style="color:var(--text-dim);font-size:12px">
-          从评分系统导出:pos 高分回复 / 手动回复 / 纠正回复 / 高分训练剧本 → SFT 集;纠正功能天然产出 DPO 偏好对
-          (chosen=纠正文本,rejected=原回复)。LLaMA-Factory 格式 JSONL,写入服务器 server/data/training/。
-        </span>
-        <n-space v-if="exportResult" align="center" :wrap="true">
-          <n-tag type="success">SFT {{ exportResult.sft }} 条</n-tag>
-          <n-tag type="info">DPO {{ exportResult.dpo }} 对</n-tag>
-          <n-tag v-for="(v, k) in exportResult.by_source" :key="k" size="small">{{ k }}: {{ v }}</n-tag>
-        </n-space>
-        <div v-if="exportResult" style="font-size:11px;color:var(--text-dim);word-break:break-all">
-          {{ exportResult.files.join(' ; ') }}
-        </div>
-      </n-space>
-    </n-card>
+    <TrainingExport :oid="oid" />
 
     <n-card title="危险操作">
       <n-space vertical size="large">

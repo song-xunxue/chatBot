@@ -11,7 +11,8 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { NCard, NSpace, NButton, NTag, NSpin, NEmpty, NInput, NInputNumber, NModal,
          NSelect, NCollapse, NCollapseItem, useMessage } from 'naive-ui'
-import { getSystemConfig, reloadSystem, resetAllData, benchmarkPersona, exportTraining } from '@/api'
+import { getSystemConfig, reloadSystem, resetAllData, benchmarkPersona } from '@/api'
+import TrainingExport from '@/components/TrainingExport.vue'
 import { useObject } from '@/composables/useObject'
 
 const message = useMessage()
@@ -45,22 +46,6 @@ async function runBenchmark() {
     message.success(`盲测完成:${r.a.provider} 均 ${r.a.avg ?? '—'} vs ${r.b.provider} 均 ${r.b.avg ?? '—'}`)
   } catch (e: any) { message.error('' + e) }
   finally { benchRunning.value = false }
-}
-
-// —— 训练数据导出(训练前置 B1)——
-const exportMinScore = ref(85)
-const exporting = ref(false)
-const exportResult = ref<any>(null)
-
-async function doExport() {
-  if (!oid.value || oid.value === 'default') { message.warning('oid 未绑定真实会话'); return }
-  exporting.value = true
-  try {
-    const r = await exportTraining(oid.value, { min_score: exportMinScore.value })
-    exportResult.value = r
-    message.success(`已导出:SFT ${r.sft} 条 + DPO ${r.dpo} 对`)
-  } catch (e: any) { message.error('' + e) }
-  finally { exporting.value = false }
 }
 
 // 清空所有数据(危险操作)
@@ -179,20 +164,7 @@ onMounted(async () => {
       </n-space>
     </n-card>
 
-    <!-- 训练前置:训练数据导出(B1) -->
-    <n-card title="训练数据导出(训练前置)">
-      <n-space vertical size="small">
-        <n-space align="center">
-          <n-input-number v-model:value="exportMinScore" :min="0" :max="100" size="large" style="width:110px" />
-          <n-button type="primary" size="large" style="flex:1" :loading="exporting" @click="doExport">导出训练数据</n-button>
-        </n-space>
-        <div class="m-hint">pos 高分/手动/纠正/高分剧本 → SFT;纠正功能天然产出 DPO 偏好对。LLaMA-Factory 格式,写服务器 server/data/training/</div>
-        <n-space v-if="exportResult" :wrap="true">
-          <n-tag type="success">SFT {{ exportResult.sft }} 条</n-tag>
-          <n-tag type="info">DPO {{ exportResult.dpo }} 对</n-tag>
-        </n-space>
-      </n-space>
-    </n-card>
+    <TrainingExport :oid="oid" mobile />
 
     <!-- ③ 危险操作(红色强调,置底) -->
     <n-card title="危险操作">
