@@ -90,7 +90,7 @@ async def benchmark_persona(redis, oid: str, *, provider_a: str, provider_b: str
                     prov_res["errors"] += 1
                     sample[tag] = {"reply": _truncate(reply), "score": None}
                 else:
-                    score, _reason = judged
+                    score = judged[0]
                     prov_res["scores"].append(score)
                     sample[tag] = {"reply": _truncate(reply), "score": score}
             except Exception as e:

@@ -31,7 +31,7 @@ router = APIRouter(prefix="/api/v1", tags=["score"])
 
 @router.get("/chat/messages/{mid}/score", dependencies=[Depends(verify_token)])
 async def get_score(mid: str):
-    """取该消息 score 四元组(+ score_reason/score_manual 标记)"""
+    """取评分四元组、理由、人工标记与分项评价 evaluation。"""
     from score import service as score_service
     redis = await get_redis()
     data = await score_service.get_score(redis, mid)

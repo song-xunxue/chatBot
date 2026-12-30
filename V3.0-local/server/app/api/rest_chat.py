@@ -19,6 +19,7 @@
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from api._auth import verify_token
+from score.evaluation import eligible_reply, evaluation
 from storage.redis_client import get_redis
 from storage import chat_store
 
@@ -54,7 +55,11 @@ async def list_messages(object_id: str,
                         limit: int = Query(default=500, ge=1, le=5000)):
     """列消息(完整字段含 score 四元组)。block_id 指定则只列该 block;否则跨 block 取最近 limit 条。"""
     redis = await get_redis()
-    return await chat_store.list_messages(redis, object_id, block_id=block_id or None, limit=limit)
+    items = await chat_store.list_messages(redis, object_id, block_id=block_id or None, limit=limit)
+    for msg in items:
+        if msg.get("sender") in ("ai", "proxy"):
+            msg["evaluation"] = evaluation(msg)
+    return items
 
 
 @router.get("/chat/messages/{mid}", dependencies=[Depends(verify_token)])
@@ -83,7 +88,7 @@ async def set_message_note(mid: str, body: dict = Body(default={})):
 async def delete_message(mid: str):
     """物理删单条消息(2026-08-18 真删除:msg Hash + block msgs 索引移除,会话不再出现)。
     原软删只打 status=deleted 标记、内容永留——对齐 QQ 客户端删除语义。
-    删前联动:sender∈(ai,proxy) 且有 score → 写 score neg 队列(文本副本进样本,训练价值不丢)。"""
+    删前联动:完整应答且有 score → 写 score neg 队列(文本副本进样本,训练价值不丢)。"""
     redis = await get_redis()
     msg = await chat_store.get_message(redis, mid)
     if msg is None:
@@ -93,7 +98,7 @@ async def delete_message(mid: str):
     # 否则删除恒正样本(手动回复[手]100/纠正[纠]100)后 pos 残留,同一文本同时以
     # 黄金正样本+负样本驱动反推,互相矛盾
     linked = False
-    if msg.get("sender") in ("ai", "proxy"):
+    if eligible_reply(msg):
         raw_score = msg.get("score", "")
         if raw_score not in ("", None):
             try:
@@ -123,7 +128,7 @@ async def close_block(block_id: str, body: dict = Body(default={})):
 @router.delete("/chat/blocks/{block_id}", dependencies=[Depends(verify_token)])
 async def delete_block(block_id: str):
     """物理删单个 block + 其全部消息(2026-07-05 会话整体删除)。
-    删前联动:ai/proxy 有 score 的消息写 score neg 队列保留反推样本。返回 {deleted_msgs, neg_linked}。"""
+    删前联动:有分数的完整应答写 score neg 队列保留反推样本。返回 {deleted_msgs, neg_linked}。"""
     redis = await get_redis()
     r = await chat_store.delete_block(redis, block_id)
     return {"deleted": True, **r}

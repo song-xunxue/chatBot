@@ -493,7 +493,7 @@ async def hard_delete_message(redis: Redis, mid: str) -> bool:
 
 async def delete_block(redis: Redis, block_id: str) -> dict:
     """物理删单个 block + 其全部消息(2026-07-05 会话整体删除)。
-    删前联动:sender∈(ai,proxy) 且有 score 的消息写 score neg 队列(保留反推训练价值,清理不浪费样本)。
+    删前联动:完整应答且有 score 的消息写 score neg 队列(保留反推训练价值,清理不浪费样本)。
     物理删:block Hash + msgs ZSet + 各 msg Hash + 从会话 blocks ZSet 移除;若该 block 是 active 一并清。
     返回 {deleted_msgs, neg_linked}。block 不存在返回 {deleted_msgs:0, neg_linked:0}。"""
     block = await redis.hgetall(_block_key(block_id))
@@ -502,17 +502,19 @@ async def delete_block(redis: Redis, block_id: str) -> dict:
     object_id = block.get("object_id", "")
     mids = await redis.zrange(_msgs_key(block_id), 0, -1)
     neg_linked = 0
-    # 删前联动 neg(软失败:记样本失败不阻塞删除)
+    from score.evaluation import eligible_reply
+    # 删前联动仅处理完整应答。
     for mid in mids:
         msg = await redis.hgetall(_msg_key(mid))
         if not msg:
             continue
-        if msg.get("sender") in ("ai", "proxy"):
+        if eligible_reply(msg):
             raw_score = msg.get("score", "")
             if raw_score not in ("", None):
                 try:
                     score_val = int(float(raw_score))
                     from score import service as score_service
+                    await score_service.remove_sample_by_mid(redis, object_id, mid)
                     await score_service.record_negative_sample(
                         redis, object_id, mid, msg.get("content", ""), score_val)
                     neg_linked += 1
