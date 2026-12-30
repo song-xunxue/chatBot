@@ -205,11 +205,15 @@ async def close_block(redis: Redis, block_id: str, *, reason: str = "silence") -
 
 async def append_message(redis: Redis, object_id: str, *,
                          sender: str, content: str, rich: str = "",
-                         source: str = "live", ts: int = 0) -> str:
+                         source: str = "live", ts: int = 0, turn_id: str = "",
+                         delivery_status: str = "", delivery_parts: str = "") -> str:
     """追加消息到当前 open block,生成全局 UUID mid,返回 mid。
     ai/proxy 消息的 score 四元组由调用方后续用 set_score 补(M3),此处留空。"""
     ts = ts or _now_ms()
     block = await open_or_get_block(redis, object_id, source=source, ts=ts)
+    if turn_id and ts <= int(block["end_ts"]) and await redis.zcard(_msgs_key(block["block_id"])):
+        # 新回合在同一毫秒完成时，不能让 ZSet 按随机 mid 排乱顺序。
+        ts = max(ts, int(block["end_ts"]) + 1)
     block_id = block["block_id"]
     mid = _gen_id()
     msg = {
@@ -229,6 +233,10 @@ async def append_message(redis: Redis, object_id: str, *,
         "score": "",
         "score_note": "",   # 评分批注(2026-07-07,说明为什么这个分;手动改分填)
     }
+    if turn_id:
+        msg["turn_id"] = turn_id
+    if delivery_status:
+        msg.update(delivery_status=delivery_status, delivery_parts=delivery_parts)
     pipe = redis.pipeline()
     pipe.hset(_msg_key(mid), mapping=msg)            # 消息详情
     pipe.zadd(_msgs_key(block_id), {mid: ts})        # block 内消息索引(按 ts 排序)

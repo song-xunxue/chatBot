@@ -164,7 +164,7 @@ async def stage_build_messages(ctx: MessageContext) -> list[Message]:
 
 async def stage_llm_stream(ctx: MessageContext) -> AsyncIterator[str]:
     """阶段④:流式调用 LLM,异步生成器逐 token 产出文本。
-    QQ 场景不逐 token 发(由 webhook 累积为完整回复再下发);流式接口保留供 M6 outputpro 分段。"""
+    QQ 场景由 runner 汇总完整回复，再按投递计划下发。"""
     provider = get_provider(ctx.provider_name)
     messages = await stage_build_messages(ctx)
     async for delta in provider.stream_chat(messages, model=ctx.model):
@@ -179,13 +179,15 @@ async def stage_save(ctx: MessageContext, redis: Redis, *,
     user_ts/reply_ts:显式 ts(代答同 block 递增保对话连续);None→ctx.created_ts or now / base+1。
     回复 mid 存 ctx.reply_mid,供 stage_score 评分定位。"""
     base_ts = user_ts if user_ts else (ctx.created_ts or int(time.time() * 1000))
-    await chat_store.append_message(redis, ctx.object_id,
-                                    sender="user", content=ctx.user_text,
-                                    source="live", ts=base_ts)
+    meta = ctx.delivery.metadata() if ctx.delivery else {}
+    await chat_store.append_message(redis, ctx.object_id, sender="user", content=ctx.user_text,
+                                    source="live", ts=base_ts, turn_id=ctx.turn_id, **meta)
+    if not ctx.reply_text.strip():
+        return
     r_ts = reply_ts if reply_ts else base_ts + 1
     ctx.reply_mid = await chat_store.append_message(redis, ctx.object_id,
                                                     sender=reply_sender, content=ctx.reply_text,
-                                                    source=reply_source, ts=r_ts)
+                                                    source=reply_source, ts=r_ts, turn_id=ctx.turn_id, **meta)
 
 
 async def stage_score(ctx: MessageContext, redis: Redis, *,
@@ -298,6 +300,8 @@ async def run_post_reply_chain(ctx: MessageContext, redis: Redis, *,
     takeover 在 memory 后,时序语义不同且与 reply_text 修改耦合,各调用方按既有时机调 stage_mood_update。"""
     await stage_save(ctx, redis, reply_sender=reply_sender, reply_source=reply_source,
                      user_ts=user_ts, reply_ts=reply_ts)
+    if not ctx.reply_mid:
+        return None
     score = await stage_score(ctx, redis, mood_value=score_mood_value, provider_name=score_provider,
                               force_positive=force_positive)
     if score and isinstance(score, dict):

@@ -12,6 +12,7 @@ from plugins.continuous_send.plugin import split_reply, ContinuousSendPlugin
 from plugins.base import PluginContext
 from plugins.manifest import PluginManifest
 from pipeline.context import MessageContext
+from pipeline.delivery import deliver_reply
 
 
 class _FakeManager:
@@ -67,6 +68,9 @@ async def test_on_message_out_splits_with_incrementing_msg_seq(fake_adapter):
                          reply_text="嗯？\n夫君这么晚还在撒娇呀\n是不是又熬夜了")
     ctx.qq_msg_id = "msgX"
     await p.on_message_out(ctx)
+    assert not fake_adapter.sent
+    if ctx.delivery_plan.segments:
+        await deliver_reply(ctx)
     sent = fake_adapter.sent
     assert len(sent) == 3
     assert [s[2] for s in sent] == ["嗯？", "夫君这么晚还在撒娇呀", "是不是又熬夜了"]
@@ -82,6 +86,9 @@ async def test_on_message_out_single_line_no_send(fake_adapter):
     ctx = MessageContext(object_id="u1", reply_text="就一句")
     ctx.qq_msg_id = "msgX"
     await p.on_message_out(ctx)
+    assert not fake_adapter.sent
+    if ctx.delivery_plan.segments:
+        await deliver_reply(ctx)
     assert fake_adapter.sent == []
     assert ctx.reply_sent is False
 
@@ -91,6 +98,9 @@ async def test_on_message_out_no_msg_id_skip(fake_adapter):
     p = _make_plugin()
     ctx = MessageContext(object_id="u1", reply_text="甲\n乙\n丙")
     await p.on_message_out(ctx)
+    assert not fake_adapter.sent
+    if ctx.delivery_plan.segments:
+        await deliver_reply(ctx)
     assert fake_adapter.sent == []
 
 
@@ -111,9 +121,8 @@ async def test_on_before_llm_sleeps_random_delay(monkeypatch):
     assert 3.0 <= slept[0] <= 5.0         # 默认 reply_delay 3000-5000ms
 
 
-async def test_on_message_out_segment_failure_falls_back(fake_adapter):
-    """集成层:第 2 段下发失败(adapter 抛异常,如 official 400 / onebot 风控拒发)
-    → 兜底:剩余段写回 reply_text + reply_sent=False,让入口单条发(内容不丢)。"""
+async def test_on_message_out_segment_failure_keeps_prefix(fake_adapter):
+    """第 2 段拒发，只保留已确认的第 1 段。"""
     calls = [0]
     _orig = fake_adapter.send_text
 
@@ -128,10 +137,13 @@ async def test_on_message_out_segment_failure_falls_back(fake_adapter):
     ctx = MessageContext(object_id="u1", reply_text="甲\n乙\n丙")
     ctx.qq_msg_id = "msgX"
     await p.on_message_out(ctx)
+    assert not fake_adapter.sent
+    if ctx.delivery_plan.segments:
+        await deliver_reply(ctx)
     assert calls[0] == 2                  # 第 2 段失败中止
     assert len(fake_adapter.sent) == 1 and fake_adapter.sent[0][4] == 1   # 仅第 1 段成功
-    assert ctx.reply_sent is False        # 兜底:入口接管单条发
-    assert "乙" in ctx.reply_text and "丙" in ctx.reply_text   # 剩余写回(内容不丢)
+    assert ctx.reply_sent and ctx.delivery.status == "partial"
+    assert ctx.reply_text == "甲"
 
 
 # ================ 2026-11-12 策略升级:句级拆分 ================
@@ -240,6 +252,9 @@ async def test_on_message_out_typing_interval_sleeps_per_gap(fake_adapter, monke
     ctx = MessageContext(object_id="u1", reply_text="嗯？你回来啦。\n想你了")
     ctx.qq_msg_id = "msgX"
     await p.on_message_out(ctx)
+    assert not fake_adapter.sent
+    if ctx.delivery_plan.segments:
+        await deliver_reply(ctx)
     assert len(fake_adapter.sent) == 3
     assert len(slept) == 2                  # 3 段间 2 次延迟
     assert all(0.4 <= d <= 3.5 for d in slept)   # typing 夹取范围
@@ -255,6 +270,9 @@ async def test_on_message_out_sticker_segment_sent(fake_adapter, monkeypatch):
     ctx = MessageContext(object_id="u1", reply_text="嗯？你回来啦。\n[表情包: 开心跳跃]")
     ctx.qq_msg_id = "msgX"
     await p.on_message_out(ctx)
+    assert not fake_adapter.sent
+    if ctx.delivery_plan.segments:
+        await deliver_reply(ctx)
     assert [s[2] for s in fake_adapter.sent] == ["嗯？", "你回来啦。", "[表情包: 开心跳跃]"]
     assert [s[4] for s in fake_adapter.sent] == [1, 2, 3]
     assert ctx.reply_sent is True

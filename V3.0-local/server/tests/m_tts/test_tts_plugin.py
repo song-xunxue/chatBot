@@ -8,25 +8,25 @@ tts_reply 插件 + 插件参数端点单测(M-tts,2026-08-04)
 
 日期: 2026-08-04
 """
-import base64
-
-import modality.silk as silk_mod
 import modality.tts as tts_mod
 import plugins.tts_reply.plugin as tts_plugin_mod
 import adapter as adapter_mod
 from plugins.base import PluginContext
+from pipeline.context import MessageContext
+from pipeline.delivery import deliver_reply
 
 DEFAULT_PARAMS = {"voice": "claire", "speed": 1.0, "gain": 0.0,
                   "emotion_enable": True, "send_text_also": False}
 
 
-class _Ctx:
-    """轻量 MessageContext(只含插件用到的字段)"""
-    def __init__(self, oid="oid1", reply_text="夫君辛苦啦", qq_msg_id="MID"):
-        self.object_id = oid
-        self.reply_text = reply_text
-        self.qq_msg_id = qq_msg_id
-        self.reply_sent = False
+def _Ctx(qq_msg_id="MID"):
+    return MessageContext(object_id="oid1", reply_text="今天辛苦啦", qq_msg_id=qq_msg_id)
+
+
+async def _run(params, ctx):
+    await _make_plugin(params).on_message_out(ctx)
+    assert not ctx.reply_sent
+    await deliver_reply(ctx)
 
 
 class _FakeManager:
@@ -89,7 +89,7 @@ async def test_voice_only_sets_reply_sent(monkeypatch):
     """send_text_also=False:只发语音(msg_seq=1),reply_sent=True,无文本下发,情感指令注入"""
     cap = _mock_chain(monkeypatch)
     ctx = _Ctx()
-    await _make_plugin(DEFAULT_PARAMS).on_message_out(ctx)
+    await _run(DEFAULT_PARAMS, ctx)
     assert ctx.reply_sent is True
     assert cap["send_voice"] == [dict(oid="oid1", audio=b"MP3", msg_id="MID", msg_seq=1)]
     assert cap["send_msg"] == []
@@ -100,34 +100,36 @@ async def test_text_also_sends_both(monkeypatch):
     """send_text_also=True:先文本(msg_seq=1)再语音(msg_seq=2)"""
     cap = _mock_chain(monkeypatch)
     ctx = _Ctx()
-    await _make_plugin({**DEFAULT_PARAMS, "send_text_also": True}).on_message_out(ctx)
+    await _run({**DEFAULT_PARAMS, "send_text_also": True}, ctx)
     assert ctx.reply_sent is True
-    assert cap["send_msg"] == [dict(oid="oid1", content="夫君辛苦啦", msg_id="MID", msg_seq=1)]
+    assert cap["send_msg"] == [dict(oid="oid1", content="今天辛苦啦", msg_id="MID", msg_seq=1)]
     assert cap["send_voice"] == [dict(oid="oid1", audio=b"MP3", msg_id="MID", msg_seq=2)]
 
 
 async def test_emotion_disabled(monkeypatch):
     """emotion_enable=False:synth emotion 传空(不发 <|endofprompt|> 指令)"""
     cap = _mock_chain(monkeypatch)
-    await _make_plugin({**DEFAULT_PARAMS, "emotion_enable": False}).on_message_out(_Ctx())
+    await _run({**DEFAULT_PARAMS, "emotion_enable": False}, _Ctx())
     assert cap["synth"]["emotion"] == ""
 
 
 async def test_soft_fail_keeps_text(monkeypatch):
-    """TTS 合成异常 → reply_sent 保持 False(webhook 发文本兜底),语音未发"""
+    """TTS 合成异常 → 执行器发一次文本兜底,语音未发"""
     cap = _mock_chain(monkeypatch, synth_exc=RuntimeError("TTS 挂了"))
     ctx = _Ctx()
-    await _make_plugin(DEFAULT_PARAMS).on_message_out(ctx)
-    assert ctx.reply_sent is False
+    await _run(DEFAULT_PARAMS, ctx)
+    assert ctx.reply_sent and ctx.delivery.status == "partial"
+    assert len(cap["send_msg"]) == 1
     assert cap["send_voice"] == []
 
 
 async def test_stub_empty_mp3_skips(monkeypatch):
-    """stub/空 mp3 → 跳过语音(reply_sent 不设,webhook 发文本)"""
+    """stub/空 mp3 → 按计划降级文本"""
     cap = _mock_chain(monkeypatch, mp3=b"")
     ctx = _Ctx()
-    await _make_plugin(DEFAULT_PARAMS).on_message_out(ctx)
-    assert ctx.reply_sent is False
+    await _run(DEFAULT_PARAMS, ctx)
+    assert ctx.reply_sent and ctx.delivery.status == "partial"
+    assert len(cap["send_msg"]) == 1
     assert cap["upload"] == []
 
 
@@ -135,7 +137,7 @@ async def test_no_msg_id_skips(monkeypatch):
     """无 qq_msg_id(非被动回复)→ 不处理"""
     cap = _mock_chain(monkeypatch)
     ctx = _Ctx(qq_msg_id="")
-    await _make_plugin(DEFAULT_PARAMS).on_message_out(ctx)
+    await _run(DEFAULT_PARAMS, ctx)
     assert ctx.reply_sent is False
     assert cap["send_voice"] == []
 
@@ -144,7 +146,7 @@ async def test_audio_bytes_reach_adapter(monkeypatch):
     """合成音频 bytes 直达 adapter.send_voice(2026-10-01 起 wav/mp3 直传,NapCat 自转 silk)"""
     audio = b"RIFFwav-data"
     cap = _mock_chain(monkeypatch, mp3=audio)
-    await _make_plugin(DEFAULT_PARAMS).on_message_out(_Ctx())
+    await _run(DEFAULT_PARAMS, _Ctx())
     assert cap["send_voice"][0]["audio"] == audio
 
 

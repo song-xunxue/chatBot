@@ -594,21 +594,13 @@ async def _process_batch(user_id: str, state: dict) -> None:
     if await takeover_store.is_enabled(redis, user_id) or await takeover_store.is_silenced(redis, user_id):
         await chat_store.append_message(redis, user_id, sender="user", content=combined, source="live")
         return
-    ctx = MessageContext(object_id=user_id, user_text=combined,
+    ctx = MessageContext(object_id=user_id, user_text=combined, deliver_qq=True,
                          created_ts=int(time.time() * 1000), qq_msg_id=state["msg_id"])
     logger.info("pipeline 处理开始(onebot) user=%s 输入长度=%d", user_id, len(combined))
     try:
         async for _token in run_stream(ctx):
             pass
-        reply = ctx.reply_text
-        if not reply:
-            logger.info("pipeline 未生成回复(onebot) user=%s", user_id)
-        elif getattr(ctx, "reply_sent", False):
-            logger.info("回复已由插件分段发送(onebot) user=%s", user_id)
-        else:
-            from adapter import get_current_adapter
-            adapter = await get_current_adapter()
-            await adapter.send_text(user_id, reply, msg_id=ctx.qq_msg_id)
-            logger.info("回复已发送(onebot) user=%s 长度=%d", user_id, len(reply))
+        logger.info("QQ 回合结束 turn=%s status=%s", ctx.turn_id,
+                    ctx.delivery.status if ctx.delivery else "skipped")
     except Exception:
         logger.exception("pipeline 处理失败(onebot) user=%s", user_id)

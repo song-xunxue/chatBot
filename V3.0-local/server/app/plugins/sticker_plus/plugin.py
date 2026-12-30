@@ -48,10 +48,8 @@ class StickerPlusPlugin(Plugin):
         redis = self.pctx.redis
         reply_text = (ctx.reply_text or "").strip()
         # 排除链(每条跳过都带原因 debug,便于线上排查"为何没配图")
-        if ctx.reply_sent:
-            # 回复已被更早的插件发出(tts_reply(300) 已发语音置位;continuous_send(400) 在
-            # 本插件(350)之后执行,不可能先置位),再改文本已无效
-            logger.debug("sticker_plus 跳过:回复已被其他插件发送 oid=%s", ctx.object_id)
+        if ctx.reply_sent or ctx.delivery_plan.voice is not None:
+            # 语音计划优先，避免语音选定后再自动追加配图。
             return
         if not reply_text:
             # 空白回复/纯语音(文本为空),无从配图

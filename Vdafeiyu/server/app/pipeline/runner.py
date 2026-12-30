@@ -2,8 +2,8 @@
 管道 runner:编排各阶段顺序执行
 流式入口 run_stream:
   on_message_in → load_history → persona_inject → memory_retrieve → mood_inject
-  → on_before_llm → llm_stream(边产边推) → on_after_llm → mood_update → on_message_out
-  → save → memory_write
+  → on_before_llm → llm_stream(边产边推) → on_after_llm → on_message_out
+  → 投递并确认 QQ 正文 → save → 评分与记忆 → mood_update
 
 V2.0 适配(M2):mood 融入架构后 stage_mood_inject/stage_mood_update 作为独立阶段
 (非插件钩子)。bus 未初始化时跳过插件钩子,保持降级兼容。
@@ -18,6 +18,7 @@ V2.0 适配(M2):mood 融入架构后 stage_mood_inject/stage_mood_update 作为�
 from typing import AsyncIterator
 
 from pipeline.context import MessageContext
+from pipeline.delivery import deliver_reply
 from pipeline.turns import serial_turn
 from pipeline.stages import (
     stage_load_history, stage_persona_inject, stage_memory_retrieve,
@@ -43,9 +44,9 @@ async def _run_turn(ctx: MessageContext) -> AsyncIterator[str]:
 
     顺序:
       on_message_in → ①取历史 → ②人设注入 → ②.5记忆检索 → ②.6心情注入
-      → on_before_llm → ③流式调 LLM(边产边推) → on_after_llm → ②.6'心情更新
-      → on_message_out → ④存历史 → ④.5评分(M3) → ⑤记忆编码
-    QQ 场景调用方(webhook)迭代本生成器累积为完整回复,再一次性被动下发(不逐 token 发)。
+      → on_before_llm → ③流式调 LLM(边产边推) → on_after_llm
+      → on_message_out → QQ 计划执行 → ④存历史 → 评分和记忆编码
+    QQ 和 DSH 调用方均须耗尽生成器，QQ 不得在外层补发。
     插件钩子(M6 加载插件后才生效):on_message_in(STOP 丢弃)/on_before_llm(STOP 跳过 LLM)/
       on_after_llm(仅 LLM 真实产出时触发;STOP 跳过回复增强)/on_message_out(置于 save 前)。
     """
@@ -84,15 +85,14 @@ async def _run_turn(ctx: MessageContext) -> AsyncIterator[str]:
     if bus is not None and not skip_llm:
         if await bus.fire(ON_AFTER_LLM, ctx) == HookResult.STOP:
             skip_out = True
-    # ②.6'心情情感更新(按回复关键词更新 mood)
-    await stage_mood_update(ctx, redis)
     # on_message_out:回复增强/多段合并;置于 stage_save 之前,使其对 reply_text 的改写入历史
     if bus is not None and not skip_out:
         await bus.fire(ON_MESSAGE_OUT, ctx)
-    # ④④.5⑤ 统一回合后副作用链 save→score→memory(架构 #1,与 takeover 共用);
-    # mood_update 已在上方 on_message_out 前调过(pipeline 时序)
+    await deliver_reply(ctx)
     await run_post_reply_chain(ctx, redis,
                                reply_sender="ai", reply_source="live",
                                score_mood_value=ctx.mood_value,
                                score_provider=ctx.provider_name,
                                await_memory=False)
+    if ctx.reply_text:
+        await stage_mood_update(ctx, redis)

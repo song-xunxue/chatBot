@@ -1,8 +1,6 @@
 """
 continuous_send 插件(消息分段发送,2026-07-07)
-on_message_out:拆 reply_text 成多段,逐段 adapter.send_text 下发(多个气泡,像真人微信连发)。
-不改 reply_text(save 仍存完整对话历史),发完设 ctx.reply_sent=True 让入口跳过默认单条下发。
-拆分/间隔/最大段数面板可配(config_schema)。失败兜底:某段下发失败则剩余写回 reply_text 交入口单条发。
+2026-12-30 仅规划气泡与间隔。投递中断由执行器处理，禁止入口再发整条。
 
 日期: 2026-07-07
 
@@ -24,14 +22,11 @@ on_message_out:拆 reply_text 成多段,逐段 adapter.send_text 下发(多个�
      ④config_schema 全部数值参数补 min/max(REST 服务端校验,修负数 interval 炸 random.uniform)
 """
 import asyncio
-import logging
 import math
 import random
 import re
 
 from plugins.base import Plugin, HookResult
-
-logger = logging.getLogger(__name__)
 
 # 句级拆分字符集(规则对齐 DSH qq-link 按句拆)
 _SENT_END = set("。！？；…!?;~～")            # 句末切点(~为聊天气声,按句尾算)
@@ -144,34 +139,15 @@ class ContinuousSendPlugin(Plugin):
         return HookResult.CONTINUE
 
     async def on_message_out(self, ctx):
-        if getattr(ctx, "reply_sent", False):
-            return HookResult.CONTINUE  # 已由其他插件处理(如 tts_reply 发语音),跳过分段
+        if ctx.reply_sent or not ctx.qq_msg_id or ctx.delivery_plan.voice is not None:
+            return HookResult.CONTINUE
         params = await self.get_params(ctx.object_id)
         max_seg = int(params.get("max_segments", 3))
         min_seg = int(params.get("min_segments", 2))
         split_mode = str(params.get("split_mode") or "sentence")
         segments = split_reply(ctx.reply_text, max_seg, min_seg, split_mode=split_mode)
-        if len(segments) <= 1:
-            return HookResult.CONTINUE             # 段数不足,不拆,交 webhook 单条发
-        msg_id = getattr(ctx, "qq_msg_id", "")
-        if not msg_id:
-            return HookResult.CONTINUE             # 无 msg_id(非被动回复),不处理
-        from adapter import get_current_adapter   # V3.0:平台适配器(official/onebot 配置驱动)
-        adapter = await get_current_adapter()
-        for i, seg in enumerate(segments):
-            if i > 0:
-                # 段间延迟按下一段 seg 字数模拟打字(typing/random/fixed 三档,面板可配)
-                await asyncio.sleep(_seg_delay(seg, params))
-            try:
-                # msg_seq 递增(1,2,3...):official 被动回复同 msg_id 必须用不同 msg_seq(否则 400);
-                # onebot 忽略 msg_seq(主动直发无窗口概念)。分段发送的关键在 official 侧。
-                await adapter.send_text(ctx.object_id, seg, msg_id=msg_id, msg_seq=i + 1)
-            except Exception:
-                # 兜底:某段失败 → 剩余段(含当前)写回 reply_text,清 reply_sent,让入口单条兜底发
-                logger.exception("continuous_send 第 %d 段下发失败,剩余交入口兜底 oid=%s",
-                                 i + 1, ctx.object_id)
-                ctx.reply_text = "\n".join(segments[i:])
-                ctx.reply_sent = False
-                return HookResult.CONTINUE
-        ctx.reply_sent = True                      # 全部发完,标记 webhook 跳过默认单条下发
+        if len(segments) > 1:
+            ctx.delivery_plan.segments = [
+                (seg, _seg_delay(seg, params) if i else 0) for i, seg in enumerate(segments)
+            ]
         return HookResult.CONTINUE

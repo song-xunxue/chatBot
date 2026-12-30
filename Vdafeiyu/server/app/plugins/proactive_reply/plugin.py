@@ -3,7 +3,7 @@ proactive_reply 插件(主动消息·主动搭话)
 - on_tick:对当前对象做五重门控(静默时段/每日上限/最小间隔/空闲阈值/概率),全过才主动搭话;
   命中后复用主链路口径(人设 render_system_prompt + mood hint + OUTPUT_CONTRACT + 最近 6 条对话)
   让本地模型生成一句 20-60 字开场白,经 takeover.send_proactive 以人设身份发出
-  (落 proxy 消息进 live 历史 + 下发 QQ,面板可见)。
+  (下发 QQ 后将已确认的正文写入 live 历史，面板可见)。
 - 状态存 Redis(mychat:proactive:*):上次发送时间戳 + 当日计数(按日期分键,自然日切换自动归零)。
 - 全链软失败:任何异常只记日志绝不外抛,不影响 tick 循环与其他插件。
 
@@ -266,19 +266,16 @@ class ProactiveReplyPlugin(Plugin):
         use_tts = _as_bool(params.get("use_tts", False))
         try:
             result = await send_proactive(redis, oid, content, use_tts=use_tts)
-            delivered, mode = result.get("delivered"), result.get("mode")
+            status = result.get("status", "sent" if result.get("delivered") else "failed")
         except Exception:
-            # 下发异常软失败不外抛,但状态照记(宁可少发不重发:
-            # 落库后异常的路径消息已进历史,不记账会无界重试且 daily_max 失效)
-            logger.exception("proactive_reply 下发异常 oid=%s(软失败,仍记状态防重试)", oid)
-            delivered, mode = False, ""
-        # 记状态(delivered=False 也计入:消息已落历史,重试同条易刷屏)
+            logger.exception("proactive_reply 下发异常 oid=%s", oid)
+            status = "unknown"
+        # 未确认的主动消息不进历史，仍计尝试次数，防止重复发送。
         await redis.set(last_key, int(now.timestamp()), ex=_LAST_TTL)
         count = await redis.incr(count_key)
         if count == 1:
             await redis.expire(count_key, _COUNT_TTL)
-        logger.info("proactive_reply 已主动发送 oid=%s delivered=%s mode=%s 当日第%d条",
-                    oid, delivered, mode, count)
+        logger.info("proactive_reply 主动投递 oid=%s status=%s 当日第%d次", oid, status, count)
 
     async def _last_user_msg(self, redis, oid: str) -> dict | None:
         """对方(用户)最近一条消息(含 ts 毫秒/content);无任何用户消息返回 None(视为足够空闲)。

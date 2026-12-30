@@ -28,9 +28,11 @@
      策略填充(memory/hooks);没有该扩展的栈恒空 dict,stage_build_messages 输出逐字不变
 """
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from core.config import settings
 from llm.base import Message
+from pipeline.delivery import DeliveryPlan, DeliveryResult
 
 
 @dataclass
@@ -56,12 +58,17 @@ class MessageContext:
     # 无该扩展的栈恒空 dict):{position: 文本},stage_build_messages 按锚点插 system prompt
     worldbook_sections: dict = field(default_factory=dict)
     turn_index: int = 0
+    memory_span: list[Message] | None = None             # 后台编码只用本轮及之前的消息
     created_ts: int = 0                                 # 消息时间戳(webhook 注入)
     # mood(stage_mood_inject 填充)
     mood_value: float = 0.5                             # 当前 mood 值[0,1],0.5 中性
     last_score: float = -1.0                            # 本轮回复评分(stage_score 填,memory extract 联动 importance;2026-07-07 优化3;-1=未评分)
     qq_msg_id: str = ""                                 # QQ 被动回复 msg_id(webhook 填,continuous_send 插件分段发送用;2026-07-07)
-    reply_sent: bool = False                            # 回复是否已由插件发送(continuous_send 置 True,webhook 检查跳过默认单条下发)
+    reply_sent: bool = False                            # DSH 预置以屏蔽 QQ，QQ 有确认后才置位
+    turn_id: str = field(default_factory=lambda: uuid4().hex)
+    deliver_qq: bool = False                            # 即使入站缺 msg_id，OneBot 仍可发送
+    delivery_plan: DeliveryPlan = field(default_factory=DeliveryPlan)
+    delivery: DeliveryResult | None = None
     # 富内容/插件协调
     rich: dict = field(default_factory=dict)            # 富内容收集(M6 多模态插件写入)
     plugin_meta: dict = field(default_factory=dict)     # 插件/stage 间协调状态(mood label/kaomoji 等)

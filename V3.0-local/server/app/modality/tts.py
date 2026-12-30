@@ -176,7 +176,7 @@ class GPTSoVitsProvider(TTSProvider):
 # 音色在 BreezeBlue 控制台设计保存(Voice ID),本端 voice 参数忽略(同 GPTSoVits 口径)。
 # 护栏(控费):单次文本截断 breezeblue_max_chars + 每日次数 breezeblue_daily_limit(redis 计数)。
 # 费用口径(官方博客 2026-10-29):中文每字 2 计费字符,1 credit=10 字符,$3/10000 credits;
-#   Free 套餐每天可领 400 credits≈40 条 50 字回复。失败抛异常,send_voice_reply 捕获回退文本。
+#   Free 套餐每天可领 400 credits≈40 条 50 字回复。失败抛异常,投递器捕获并按回执决定降级。
 
 
 def _append_wav_silence(data: bytes, sec: float) -> bytes:
@@ -219,7 +219,7 @@ class BreezeBlueTTSProvider(TTSProvider):
 
     async def _guard_daily(self) -> None:
         """每日次数护栏(redis INCR 按日计数,TTL 2 天自然清);超限抛 RuntimeError
-        (send_voice_reply 捕获回退文本)。redis 不可用时 cnt=None 护栏放行
+        (投递器捕获并按回执决定降级)。redis 不可用时 cnt=None 护栏放行
         (语音非关键路径,降级已有);注意超限判定在 try 外——redis 故障的异常
         不得与「超限」共用异常通道(首版 except RuntimeError 混吞过)。"""
         cnt = None
@@ -249,7 +249,7 @@ class BreezeBlueTTSProvider(TTSProvider):
         # 2026-11-08 情感表演(用户反馈"太平淡"):emotion 参数对本 provider 语义=完整表演指令
         # (infer_tts_instruction 生成,官方 voice-instruction-prompting 口径);
         # voice_settings.guidance_scale=3(表现力档上限;2026-11-08 用户反馈 2 太收致平淡,官方范围 1-10)
-        # speed 原生支持(0.5-2.0 变速不变调;2026-11-08 用户要求 1.1 倍)——send_voice_reply 透传
+        # speed 原生支持(0.5-2.0 变速不变调;2026-11-08 用户要求 1.1 倍)——synthesize_reply 透传
         payload = {"text": text}
         if emotion:
             payload["instructions"] = emotion
@@ -431,42 +431,13 @@ async def resolve_voice(redis, oid: str, fallback: str) -> str:
     return fallback
 
 
-async def send_voice_reply(oid: str, text: str, *, msg_id: str, msg_seq: int,
-                           voice: str, speed: float, gain: float,
-                           emotion_enable: bool, send_text_also: bool,
-                           human_authored: bool = False, **tts_params) -> dict | None:
-    """共享:TTS 合成 + 发语音(可选先文本)。插件 on_message_out 与 takeover _deliver 复用。
-
-    成功返 {delivered:True, mode},失败/空产出返 None(调用方降级文本下发,不阻塞主流程)。
-    音频不做本地转码直传(NapCat 内置 ffmpeg 自转 silk;自编 silk 其时长解析 0s,2026-10-01)。
-    msg_seq:起始序号——send_text_also 时 text 用 msg_seq、voice 用 msg_seq+1;否则 voice 用 msg_seq。
-    human_authored:可选同发文本是否过出站守卫(代答 admin 文本 True 跳守卫;机器回复 False 过守卫)。
-        语音本身是音频,无错误文本泄漏风险,send_c2c_voice 不过守卫。
-    """
-    from adapter import get_current_adapter   # V3.0:平台适配器(onebot=record 段 base64)
-    adapter = await get_current_adapter()
-    try:
-        tts = get_tts()
-        if getattr(tts, "name", "") == "breezeblue":
-            # 2026-11-08 修(用户反馈面板路径"有气无力"):BreezeBlue 的表演指令**无条件启用**——
-            # 这是该 API 的正确用法,无指令=平淡朗读;emotion_enable 开关只管 CosyVoice 情感短词口径
-            emotion = await infer_tts_instruction(text)
-        else:
-            emotion = await infer_tts_emotion(text) if emotion_enable else ""   # CosyVoice:短词 <|endofprompt|>
-        audio = await tts.synthesize(text, voice, speed, gain, emotion, **tts_params)
-        if not audio:
-            logger.info("TTS 空产出(stub/无 key),跳过语音 oid=%s", oid)
-            return None
-        seq = msg_seq
-        mode = "voice"
-        if send_text_also:
-            await adapter.send_text(oid, text, msg_id=msg_id, msg_seq=seq, human_authored=human_authored)
-            seq += 1
-            mode = "text+voice"
-        await adapter.send_voice(oid, audio, msg_id=msg_id, msg_seq=seq)
-        logger.info("TTS 语音已发送 oid=%s voice=%s emotion=%s mode=%s",
-                    oid, voice, emotion or "无", mode)
-        return {"delivered": True, "mode": mode}
-    except Exception:
-        logger.exception("send_voice_reply 失败 oid=%s", oid)
-        return None
+async def synthesize_reply(text: str, *, voice: str, speed: float, gain: float,
+                           emotion_enable: bool, **tts_params) -> bytes:
+    """只合成音频。投递与文本降级统一由 pipeline.delivery 执行。"""
+    tts = get_tts()
+    if getattr(tts, "name", "") == "breezeblue":
+        # BreezeBlue 始终需要表演指令，情感开关仅控制其他提供方的短词。
+        emotion = await infer_tts_instruction(text)
+    else:
+        emotion = await infer_tts_emotion(text) if emotion_enable else ""
+    return await tts.synthesize(text, voice, speed, gain, emotion, **tts_params)

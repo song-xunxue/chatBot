@@ -40,15 +40,14 @@ async def test_send_proactive_use_tts_true_forces_voice(fake_redis, fake_adapter
     async def fake_resolve_voice(redis, oid, voice):
         return voice
 
-    async def fake_send_voice_reply(oid, content, *, msg_id, msg_seq, voice, speed, gain,
-                                    emotion_enable, send_text_also, human_authored):
-        return {"delivered": True, "mode": "voice"}
+    async def fake_synthesize(text, **kwargs):
+        return b"voice"
 
     monkeypatch.setattr(tts_mod, "resolve_voice", fake_resolve_voice)
-    monkeypatch.setattr(tts_mod, "send_voice_reply", fake_send_voice_reply)
+    monkeypatch.setattr(tts_mod, "synthesize_reply", fake_synthesize)
     r = await takeover_svc.send_proactive(fake_redis, "10001", "晚安~", use_tts=True)
     assert r["delivered"] is True and r["mode"] == "voice"
-    assert fake_adapter.sent == []                    # 语音已发,不重复发文本
+    assert [item[0] for item in fake_adapter.sent] == ["voice"]
 
 
 async def test_send_proactive_use_tts_false_overrides_config(fake_redis, fake_adapter, monkeypatch):
@@ -59,7 +58,7 @@ async def test_send_proactive_use_tts_false_overrides_config(fake_redis, fake_ad
     async def boom(*a, **k):
         raise AssertionError("不应触发语音合成")
 
-    monkeypatch.setattr(tts_mod, "send_voice_reply", boom)
+    monkeypatch.setattr(tts_mod, "synthesize_reply", boom)
     r = await takeover_svc.send_proactive(fake_redis, "10001", "在吗~", use_tts=False)
     assert r["delivered"] is True and r["mode"] == "active"
     assert len(fake_adapter.sent) == 1               # 纯文本下发
