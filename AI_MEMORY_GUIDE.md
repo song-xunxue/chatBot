@@ -50,7 +50,9 @@
 
 ---
 
-## 3. 当前状态快照（2026-12-30 更新，动手前先核实）
+## 3. 当前状态快照（2026-12-31 更新，动手前先核实）
+
+- **2026-12-31 · M4 训练数据与离线回放**　双栈按会话段和回合筛选样本，分离主动消息。分项评价与人工反馈独立保存，记忆按引用证据逐条调整。导出快照、回放格式和验证边界见[开发计划第 8 节](DEVELOPMENT_PLAN.md#8-m4-训练数据与离线回放)。仅离线验收，未部署或训练。
 
 - **2026-12-30 · M3 消息投递与后台评分**　两栈采用对象锁，插件生成计划，QQ 逐条核对回执。只让已确认正文进入历史、心情、评分和记忆。M4 可按 `turn_id`、`delivery_status` 和 `delivery_parts` 查询新回合。旧数据不回填。详见[开发计划第 7 节](DEVELOPMENT_PLAN.md)。仅离线验收，未部署。
 
@@ -159,7 +161,7 @@ V3.0/server/app/
 ├── score/             # 评分: quad(四元组唯一公式) + service(LLM 评分/正负样本) + reverse_infer(反推)
 ├── storage/           # redis_client / chat_store(block 三层) / takeover_store / sticker_store
 ├── takeover/          # 对话控制: record_manual_reply(手动回复落库+金样本+静默窗) + send_proactive
-├── training/          # ★ 训练前置: benchmark.py(盲测基准) + export.py(SFT/DPO 数据导出)
+├── training/          # turns.py 回合清洗、export.py 快照、replay.py 离线回放、benchmark.py 在线盲测
 ├── api/               # REST 路由: _auth + rest_{chat,memory,mood,persona,plugin,system,takeover,
 │                      #   roleplay,multimodal,tts,training,score}
 ├── plugins/           # 插件(EventBus 6 钩子): tts_reply / continuous_send(分段连发+思考延迟) /
@@ -191,12 +193,13 @@ V3.0/server/app/
 
 **投递边界**　QQ 调用方耗尽生成器后不能再次发送。分段遇到失败或未知即停止，纯语音明确失败时才允许降级文本。失败和未知的回复不写入对话正文。
 
-### 4.4 训练管线三件套（阶段 A+B+C 已通）
+### 4.4 训练数据与评估
 
 | 件 | 位置 | 作用 |
 |---|---|---|
 | 盲测基准 | `server/app/training/benchmark.py` + `POST /api/v1/training/{oid}/benchmark` | 取真实上下文，A/B 两 provider 各生成，固定裁判（同人设口径）打分，量化人设契合度；微调前后同法对比 |
-| 数据导出 | `export.py` + `POST /api/v1/training/{oid}/export` | 聊天历史 → LLaMA-Factory 格式 JSONL（`server/data/training/`）。SFT chosen=①score≥85 ②manual 手动回复 ③corrected 纠正 ④roleplay 剧本；DPO 偏好对=correction 天然 chosen/rejected；**连发 burst 用 \n 合并成一条、纯占位([图片]等)不入训练目标** |
+| 数据导出 | `turns.py`、`export.py` 与 `POST /api/v1/training/{oid}/export` | 在 `server/data/training/<快照>/` 内分开生成 train、test 与 manifest.json。连续输入和多气泡按顺序合并。AI、手动、纠正和剧本单独统计，只有实际改写才有 DPO 对。主动消息只记编号。 |
+| 离线回放 | `server/app/training/replay.py` | 仅需 Python 3.11 标准库。校验快照和集合隔离，按测试编号比较本地候选。只向候选生成流程提供 test/inputs.jsonl，保留原快照供复测。 |
 | SFT 训练 | `V3.0/training/train_sft.py` + `run_train.bat`（本地 4060，conda **llmtrain** + unsloth） | QLoRA（4B 稳/8B 贴极限）。冒烟已通过（Qwen3-4B, loss 7.13→6.89, adapter 253MB）。重训 SOP：面板导出 JSONL → scp 回本地 → `run_train.bat vN <jsonl>` |
 
 数据闭环：手动回复/纠正自动+1 金样本 → 攒 100+ 条 → 训 v0 → 盲测 local vs glm → `deploy_ollama.py`（**待做**：merge→GGUF→`ollama create qingxun-vN`→服务器 .env 切 `LOCAL_LLM_MODEL`）。
@@ -206,18 +209,18 @@ V3.0/server/app/
 ## 5. 核心机制（必须理解的 8 件事）
 
 ### 5.1 评分四元组与正负样本
-每条 AI 回复：`score_base`（LLM 对照人设打 0-100）+ `mood_at_score` + `mood_bias`（心情档位补偿+噪声）→ `score = clamp(round(base+bias), 0, 100)`，唯一公式收口在 `score/quad.py`。**≥85 入正样本、<60 入负样本**（`mychat:score:pos|neg:{oid}`），neutral 不采样。人工干预三类黄金信号（权重高于自动评分）：**手动改分 / 纠正回复（corrected，恒正样本）/ 管理员手动 QQ 回复（manual，恒正 score=100）**。
+旧四元组和 `score/quad.py` 的心情补偿公式保留。自动评价另存 `score_dimensions`，含人设、相关性、事实一致性、自然度和逐条记忆贡献。人工分、手动示范和纠正独立记录。默认高分线 85、负分线 60，已知低分项或误用记忆可阻止自动正样本入选。详情见[双栈开发计划](DEVELOPMENT_PLAN.md)。
 
 ### 5.2 反推（reverse_infer）
 正负样本 → LLM 提炼人设字段修改建议 → **dry_run 返 diff + confirm_token → 人工面板确认 apply**（两步契约，预览不可绕过；14 字段白名单、drift 幅度校验、快照可回滚）。**绝不自动改人设**（防漂移）。样本来源三级权威：[管理员纠正/手动回复] > [真实对话] > [训练剧本]。
 
 ### 5.3 RL 闭环（诚实定位：bandit 式离线策略优化 + 人在环，非在线梯度学习）
-策略（人设+记忆召回+心情）→ 行动（回复）→ 奖励（LLM-as-judge + 人工四类信号）→ 更新（θ1 反推改人设 / θ2 记忆 useful_score / θ3 mood）。已知 **8 缺口**（改进方向，2026-09-10 架构审查确认）：①neutral 不采样 ②反推须人工 apply 无自动触发 ③用户真实不满只进 mood 不回流 score ④mood_bias 噪声使阈值边界不可复现 ⑤credit assignment 粗粒度且每 6 轮才结算 ⑥主动发送不评分 ⑦roleplay 与 live 分数口径共用阈值 ⑧T2 升 core 未实现。
+人设反推、单条记忆贡献和心情更新分别使用对应信号。M4 的记忆归因每轮独立处理，与批量抽取周期分开。现有限制包括中性样本未采集、反推仍需人工确认、情绪反馈与人工评分分离、心情补偿影响阈值、自动归因可能误判、主动消息独立留存、剧本和实聊共用分数线，以及 T2 尚未自动升为核心记忆。
 
 ### 5.4 四级记忆 + 三要素 + 三档衰减
 - **四层**：Core（常驻注入，不靠检索运气）/ Working（复用聊天历史）/ Episodic（摘要+反思）/ Long-term（事实，BM25+向量 RRF 检索+加权随机采样避确定性偏见）。
 - **三要素**（借鉴 angel_memory）：`content` + `reason`（为什么值得记）+ `tags`（≤5）；面板可编辑。LLM prompt 只注 content（省 token）。
-- **useful_score（0~1）用进废退**：本轮被召回的记忆随本轮评分集体 ±0.1（≥85 强化/<60 衰减，`_apply_score_to_recalled`）；手动档 tier≥0 与 locked 跳过。
+- **useful_score（0~1）** 只调整本轮已召回、已注入且有回复原文依据的条目。明确有帮助或误用才按配置增减，默认步长 0.1。手动档、锁定和已遗忘项跳过。人设分不再改变新事实的重要性。
 - **三档衰减**（`forgetting.should_forget`）：T2（useful_score≥0.7）永不 / T1（≥0.3）评分驱动 / T0 自然衰减（retain_score=0.4·重要+0.3·近期+0.15·访问+0.15·情感，72h 半衰期，被召回重置=间隔重复）。后台 `forget_tick` 每 6h（软遗忘→上限 200 淘汰→物理清理→睡眠巩固）。
 - **防幻觉铁律**：抽取 prompt 强制「只把 user 说的话当事实源」——根治「椰子鸡幻觉自我固化」（AI 编的承诺被抽成长期记忆→召回→再强化）。人称用第一人称视角（「我叫(角色)」「主人喜欢我」），绝不用「用户」疏离称呼（`persona.user_alias`="主人"）。
 
@@ -368,7 +371,7 @@ ssh ... 'cd ~/ChatBot-V3 && tar xzf v3.tgz --strip-components=1 && sudo bash scr
 21. NapCat 重启后登录态可能失效需重扫码；卡死态（二维码不刷新）只能 restart 容器。
 22. QQ 掉线是**静默丢数据**（WS 活着但 QQ 离线，消息全不到服务器）——曾 8 天未察觉；现已有两级监控+面板红横幅。
 23. 回填历史前必须摘 `active_block` 指针（旧 ts 恒并当前块）。
-24. `score_sample_keep=20` 只影响反推，训练导出直读聊天历史，不丢训练数据。
+24. `score_sample_keep=20` 只影响反推。训练导出逐段读取完整消息索引，排除统计见快照清单。
 
 ---
 
