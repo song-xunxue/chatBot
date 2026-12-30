@@ -96,6 +96,75 @@ async def test_filters_and_context_reset(dataset, fake_redis):
     assert result["test"]["sft"] == 0
 
 
+async def test_grouping_replay_and_no_leakage(dataset, fake_redis, tmp_path):
+    from training.replay import replay
+
+    for i in range(5):
+        await dataset("user", f"第{i}题", f"t{i}")
+        await dataset("ai", f"原答{i}", f"t{i}", score=20, corrected=f"修订{i}", score_manual="1")
+        await dataset("user", f"第{i}题追问")
+        await dataset("proxy", "人工回答", source="manual")
+        await close(fake_redis)
+    first = await export.export_training_data(fake_redis, "case")
+    second = await export.export_training_data(fake_redis, "case")
+    assert first["manifest"] != second["manifest"]
+    manifest = Path(first["manifest"])
+    assert manifest.read_bytes() == Path(second["manifest"]).read_bytes()
+    index = json.loads(manifest.read_text("utf-8"))
+    assert len(index["train"]) == 8
+    assert len(index["test"]) == 2
+    assert {x["block_id"] for x in index["train"]}.isdisjoint(x["block_id"] for x in index["test"])
+    assert first["dpo"] == 4 and first["test"]["dpo"] == 1
+    a, b = rows(first["test_files"][2])
+    assert "output" not in a and "output" not in b
+    pair, = rows(first["test_files"][1])
+    assert pair["conversations"][-1]["value"] == a["instruction"]
+    assert b["history"] == [[a["instruction"], pair["chosen"]["value"]]]
+    candidates = tmp_path / "predictions.jsonl"
+    export._write_jsonl(candidates, [{"id": b["id"], "output": "人工回答"},
+                                     {"id": a["id"], "output": pair["rejected"]["value"]}])
+    report = replay(manifest, candidates)
+    assert report["predictions"] == {"count": 2, "missing": 0, "exact_match": 1,
+                                     "compared_pairs": 1, "rejected_match": 1}
+    assert report["original_replies"]["scores"]["human"] == {"count": 1, "mean": 20}
+    assert report["original_replies"]["scores"]["factuality"]["mean"] is None
+    assert "原答" not in json.dumps(report, ensure_ascii=False)
+    candidates.write_text(json.dumps({"id": index["train"][0]["id"], "output": "bad"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="候选编号"):
+        replay(manifest, candidates)
+    index["test"][0]["block_id"] = index["train"][0]["block_id"]
+    manifest.write_text(json.dumps(index), encoding="utf-8")
+    with pytest.raises(ValueError, match="交叉"):
+        replay(manifest)
+    Path(first["test_files"][0]).write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="校验"):
+        replay(manifest)
+
+
+async def test_duplicate_inputs_roleplay_and_equal_timestamps(dataset, fake_redis, monkeypatch):
+    from training.replay import replay
+
+    monkeypatch.setattr(cs, "_now_ms", lambda: 1700000000000)
+    await dataset("user", "Ａ")
+    await dataset("user", "B")
+    await dataset("ai", "回答", score=97)
+    await close(fake_redis)
+    await dataset("user", "a b")
+    await dataset("ai", "回答", score=97)
+    await close(fake_redis)
+    await dataset("user", "孤立问题")
+    await close(fake_redis)
+    await dataset("ai", "孤立回答", score=95)
+    for role, content in [("user", "A"), ("system", "舞台说明"), ("user", "b"), ("assistant", "剧本回答")]:
+        await cs.append_roleplay_message(fake_redis, "case", role=role, content=content,
+                                         score_base=99 if role == "assistant" else None)
+    result = await export.export_training_data(fake_redis, "case")
+    assert result["skipped"]["duplicate"] == 1
+    assert result["test"]["sft"] == 0
+    assert [s["instruction"] for s in rows(result["files"][0])] == ["Ａ\nB", "A\nb"]
+    assert replay(Path(result["manifest"]))["test"] == 0
+
+
 async def test_zero_threshold_and_unscored(dataset, fake_redis, monkeypatch):
     from api import rest_training
     from unittest.mock import AsyncMock
