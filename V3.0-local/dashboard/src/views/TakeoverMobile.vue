@@ -9,17 +9,18 @@ import {
   NSpace, NInput, NButton, NSwitch, NTag, NCard, NCollapse, NCollapseItem, useMessage,
 } from 'naive-ui'
 import {
-  getTakeoverStatus, toggleTakeover, sendTakeover,
+  getTakeoverStatus, toggleTakeover,
   getTakeoverTTSConfig, setTakeoverTTSConfig,
 } from '@/api'
 import { useObject } from '@/composables/useObject'
+import { useTakeoverSend } from '@/composables/useTakeoverSend'
 
 const message = useMessage()
 const { oid, reloadTick, ensureOid } = useObject()
 watch(reloadTick, () => load())
 
 const enabled = ref(false)
-const proactiveText = ref('')
+const { proactiveText, sending, sendProactive } = useTakeoverSend(oid, message)
 const ttsEnable = ref(false)
 const ttsSendTextAlso = ref(false)
 
@@ -41,16 +42,6 @@ async function onToggle(v: boolean) {
     message.success(v ? 'AI 静默已开启(全手动)' : '已恢复自动回复')
     await load()
   } catch (e: any) { message.error('' + e); enabled.value = !v }
-}
-
-async function sendProactive() {
-  const t = proactiveText.value.trim()
-  if (!t) { message.warning('请输入要发送的内容'); return }
-  try {
-    const r = await sendTakeover(oid.value, t)
-    message.success(`已发送(下发:${r.delivered ? r.mode : '失败'})`)
-    proactiveText.value = ''
-  } catch (e: any) { message.error('' + e) }
 }
 
 async function onTtsEnable(v: boolean) {
@@ -102,7 +93,7 @@ onUnmounted(() => {})
           placeholder="以人设身份发给用户的内容..."
           :autosize="{ minRows: 2, maxRows: 6 }"
         />
-        <n-button type="primary" size="large" block :disabled="!oid || oid === 'default'" @click="sendProactive">发送</n-button>
+        <n-button type="primary" size="large" block :disabled="!oid || oid === 'default'" :loading="sending" @click="sendProactive">发送</n-button>
         <div v-if="!oid || oid === 'default'" class="m-hint" style="color:var(--danger)">
           oid 未绑定真实会话:先在 QQ 上与角色对话一次即可自动绑定
         </div>
@@ -120,7 +111,7 @@ onUnmounted(() => {})
             <n-switch :value="ttsSendTextAlso" :disabled="!ttsEnable" @update:value="onTtsSendText" />
             <span class="m-label" style="color:var(--text-dim)">同时发文本(关=只发语音;开=先文本后语音)</span>
           </n-space>
-          <div class="m-hint">音色/语速等取自「插件 → 语音回复」配置。语音失败自动降级文本。</div>
+          <div class="m-hint">音色/语速等取自「插件 → 语音回复」配置。纯语音明确失败时补发文本。</div>
         </n-space>
       </n-collapse-item>
     </n-collapse>
