@@ -40,6 +40,32 @@ logger = logging.getLogger(__name__)
 STICKER_SEND_DELAY = (0.4, 0.9)
 
 
+class SendError(RuntimeError):
+    """保留本次文本中已经确认的气泡，兼容原有 RuntimeError 调用方。"""
+
+    def __init__(self, status: str, kind: str, confirmed: list[tuple[str, str]]):
+        super().__init__(f"OneBot {kind} {status}")
+        self.status = status
+        self.kind = kind
+        self.confirmed = confirmed
+
+
+async def _send(oid: str, segments: list[dict], kind: str, confirmed: list[tuple[str, str]]) -> dict:
+    try:
+        response = await ws_client.call_action("send_private_msg", {"user_id": int(oid), "message": segments})
+    except ws_client.NotConnected as exc:
+        raise SendError("failed", kind, confirmed) from exc
+    except Exception as exc:
+        # 写帧中途断连时无法证明对端没收到。
+        raise SendError("unknown", kind, confirmed) from exc
+    if isinstance(response, dict):
+        if response.get("status") == "ok" and response.get("retcode", 0) in (0, "0"):
+            return response
+        if response.get("status") in ("failed", "ok"):
+            raise SendError("failed", kind, confirmed)
+    raise SendError("unknown", kind, confirmed)
+
+
 class OnebotAdapter:
     """OneBot v11(NapCat 真人号)出站。"""
 
@@ -49,35 +75,34 @@ class OnebotAdapter:
         # 审查#2(CQ 注入防护):message 用 array 格式,text 段不做 CQ 码解析——
         # 回复文本中的 [CQ:...] 字面量(用户诱导/引用)不会被 NapCat 解析成媒体/At。
         # [表情包: x] token 翻译成独立 image 消息(表情包单独成条,不与文本混发)
+        confirmed = []
+        if not text.strip():
+            raise SendError("failed", "text", confirmed)
         messages = await self._build_messages(text)
-        r = None
-        for i, segs in enumerate(messages):
+        for i, (segs, body) in enumerate(messages):
             if i:
                 await asyncio.sleep(random.uniform(*STICKER_SEND_DELAY))
-            r = await ws_client.call_action("send_private_msg", {
-                "user_id": int(oid),
-                "message": segs,
-            })
-            if not r or r.get("status") != "ok":
-                raise RuntimeError(f"onebot send_private_msg 失败: {r}")
-        return {"delivered": True, "mode": "onebot_text", "response": r}
+            kind = "sticker" if segs[0]["type"] == "image" else "text"
+            r = await _send(oid, segs, kind, confirmed)
+            confirmed.append((kind, body))
+        return {"delivered": True, "mode": "onebot_text", "response": r, "confirmed": confirmed}
 
     @staticmethod
-    async def _build_messages(text: str) -> list[list[dict]]:
-        """文本 → 独立消息列表(每条 = OneBot 段数组):文本 run 一条 +
+    async def _build_messages(text: str) -> list[tuple[list[dict], str]]:
+        """文本 → 独立消息列表(每条 = OneBot 段数组与对应历史文本):文本 run 一条 +
         每个 [表情包: 描述] token 各一条(image 段)。token 未匹配库文件时保留字面文本
         (透明,便于排查描述偏差);软失败不影响文本发送;无 token = 单条纯文本。"""
         from storage import sticker_store
         from storage.redis_client import get_redis
         try:
             redis = await get_redis()
-            parts: list[list[dict]] = []           # 独立消息列表
+            parts: list[tuple[list[dict], str]] = []           # 独立消息列表
             text_run: list[str] = []               # 文本片段累积(合成一条)
 
             def _flush_text() -> None:
                 joined = "".join(text_run).strip("\n")   # 去条边界的换行(token 分隔的排版产物)
                 if joined:
-                    parts.append([{"type": "text", "data": {"text": joined}}])
+                    parts.append(([{"type": "text", "data": {"text": joined}}], joined))
                 text_run.clear()
 
             for kind, val in sticker_store.split_reply_with_tokens(text):
@@ -89,18 +114,19 @@ class OnebotAdapter:
                 if path is not None:
                     b64 = base64.b64encode(sticker_store.read_bytes(path)).decode()
                     _flush_text()                  # 表情包前先把累积文本成条
-                    parts.append([{"type": "image", "data": {"file": f"base64://{b64}"}}])
+                    image = {"type": "image", "data": {"file": f"base64://{b64}"}}
+                    parts.append(([image], f"[表情包: {val}]"))
                     logger.info("表情包下发(独立成条): %s -> %s", val, path.name)
                 else:
                     logger.info("表情包未匹配库,保留字面文本: %s", val)
                     text_run.append(f"[表情包: {val}]")
             _flush_text()
             if not parts:
-                parts = [[{"type": "text", "data": {"text": text}}]]
+                parts = [([{"type": "text", "data": {"text": text}}], text)]
             return parts
         except Exception:
             logger.exception("表情包消息构建失败(回退纯文本)")
-            return [[{"type": "text", "data": {"text": text}}]]
+            return [([{"type": "text", "data": {"text": text}}], text)]
 
     async def send_voice(self, oid: str, audio_bytes: bytes, *, msg_id: str = "",
                          msg_seq: int = 1, content: str = "") -> dict:
@@ -111,10 +137,7 @@ class OnebotAdapter:
         if content:
             segs.append({"type": "text", "data": {"text": content}})
         segs.append({"type": "record", "data": {"file": f"base64://{b64}"}})
-        r = await ws_client.call_action("send_private_msg",
-                                        {"user_id": int(oid), "message": segs})
-        if not r or r.get("status") != "ok":
-            raise RuntimeError(f"onebot 发语音失败: {r}")
+        r = await _send(oid, segs, "voice", [])
         return {"delivered": True, "mode": "onebot_voice", "response": r}
 
     async def send_image(self, oid: str, image_bytes: bytes, *, msg_id: str = "",
@@ -127,10 +150,7 @@ class OnebotAdapter:
         if content:
             segs.append({"type": "text", "data": {"text": content}})
         segs.append({"type": "image", "data": {"file": f"base64://{b64}"}})
-        r = await ws_client.call_action("send_private_msg",
-                                        {"user_id": int(oid), "message": segs})
-        if not r or r.get("status") != "ok":
-            raise RuntimeError(f"onebot 发图片失败: {r}")
+        r = await _send(oid, segs, "image", [])
         return {"delivered": True, "mode": "onebot_image", "response": r}
 
     async def init(self) -> None:

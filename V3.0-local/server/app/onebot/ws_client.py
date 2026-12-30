@@ -45,6 +45,7 @@ self_id 过滤:仅处理 settings.onebot_self_id 的事件(接管对话的号;�
 import asyncio
 import json
 import logging
+import math
 import time
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -70,6 +71,8 @@ _seq = 0
 # 记录响应 message_id 区分"服务器自己发的"(忽略,pipeline 已落库)vs"管理员手动发的"(记录)。
 _sent_msg_ids: dict[str, float] = {}   # message_id -> 记录时刻(time.time,过期清理)
 _send_tags: dict[str, float] = {}      # send_private_msg 的 echo tag -> 发出时刻(响应迟到/超时兜底)
+# 未取得可关联的 message_id 时，短时保留目标与消息形态，避免回显进入手动样本。
+_unmatched_sends: dict[str, tuple[float, tuple]] = {}
 _inflight_sends = 0                    # 在途 send_private_msg 数(message_sent 先于响应的竞态等待用)
 _SENT_ID_TTL = 3600.0                  # 记录保留 1h(远大于事件上报延迟)
 _SENT_RACE_ROUNDS = 8                  # 竞态等待轮数下限(实际取 max(本值, call_timeout/step),封顶 30)
@@ -97,9 +100,13 @@ def _dispatch_response(data: dict) -> bool:
     if echo_tag and ("status" in data or "retcode" in data):
         if echo_tag in _send_tags:
             _send_tags.pop(echo_tag, None)
-            if str(data.get("retcode", 1)) == "0":
-                d = data.get("data") or {}
-                _note_sent_id(str(d.get("message_id", "") or ""))
+            payload = data.get("data")
+            mid = str(payload.get("message_id") or "") if isinstance(payload, dict) else ""
+            if data.get("status") == "failed":
+                _unmatched_sends.pop(echo_tag, None)
+            elif mid and str(data.get("retcode", 0)) == "0":
+                _note_sent_id(mid)
+                _unmatched_sends.pop(echo_tag, None)
         fut = _pending.get(echo_tag)
         if fut and not fut.done():
             fut.set_result(data)
@@ -117,28 +124,63 @@ def _note_sent_id(mid: str) -> None:
     _sent_msg_ids[mid] = now
 
 
-def _record_sent_msg_id(resp: dict) -> None:
-    """从 Action 响应提取 message_id 并登记(call_action 正常路径)。"""
-    data = resp.get("data") or {}
-    _note_sent_id(str(data.get("message_id", "") or ""))
+def _echo_key(oid: str, message) -> tuple:
+    """只在本进程比对。文本用短期哈希，媒体转码后只能辨认类型。"""
+    if isinstance(message, str):
+        if message.startswith("[CQ:record,"):
+            return oid, ("record",)
+        if message.startswith("[CQ:image,"):
+            return oid, ("image",)
+        return oid, (hash(message.strip()),)
+    parts = []
+    for segment in message if isinstance(message, list) else []:
+        if not isinstance(segment, dict):
+            continue
+        kind = segment.get("type")
+        if kind == "text":
+            parts.append(hash(str((segment.get("data") or {}).get("text", "")).strip()))
+        elif kind in ("image", "mface", "record"):
+            parts.append("image" if kind == "mface" else kind)
+    return oid, tuple(parts)
+
+
+def _possible_echo(oid: str, data: dict) -> bool:
+    key = _echo_key(oid, data.get("message") or data.get("raw_message"))
+    if not key[1]:
+        return False
+    now = time.monotonic()
+    for tag, (deadline, expected) in list(_unmatched_sends.items()):
+        if deadline < now:
+            _unmatched_sends.pop(tag, None)
+        elif key == expected:
+            _unmatched_sends.pop(tag, None)
+            return True
+    return False
 
 
 def _prune_send_tags() -> None:
     """清理过期 send echo tag 记录(>1h,同 _SENT_ID_TTL)。"""
     now = time.time()
+    for tag, (deadline, _) in list(_unmatched_sends.items()):
+        if deadline < time.monotonic():
+            _unmatched_sends.pop(tag, None)
     for k in [k for k, t in _send_tags.items() if now - t > _SENT_ID_TTL]:
         _send_tags.pop(k, None)
+
+
+class NotConnected(RuntimeError):
+    """写帧前即确定没有连接，可与回执超时区分。"""
 
 
 async def call_action(action: str, params: dict, timeout: float | None = None) -> dict | None:
     """经接管号连接发 OneBot Action,等响应(echo tag 匹配)。
     timeout 默认 settings.onebot_call_timeout(审查#4 接线,原先硬编码 5s);
-    超时返 None(软降级,调用方按失败处理);未连接抛 RuntimeError。
+    超时返 None（投递状态未知），写帧前未连接抛 NotConnected。
     2026-09-07:send_private_msg 成功响应记录 message_id(message_sent 去重用)+
     在途计数(事件先于响应的竞态等待用)。"""
     global _seq, _inflight_sends
     if _ws is None:
-        raise RuntimeError("NapCat 未连接(onebot 反向WS未建立)")
+        raise NotConnected("NapCat 未连接(onebot 反向WS未建立)")
     if timeout is None:
         timeout = settings.onebot_call_timeout
     is_send = action == "send_private_msg"
@@ -148,15 +190,15 @@ async def call_action(action: str, params: dict, timeout: float | None = None) -
     _seq += 1
     tag = f"act-{_seq}"
     if is_send:
-        _send_tags[tag] = time.time()   # 响应分发兜底记录用(_dispatch_response 同步登记)
+        _send_tags[tag] = time.time()
+        key = _echo_key(str(params.get("user_id", "")), params.get("message"))
+        if key[1]:
+            _unmatched_sends[tag] = (time.monotonic() + timeout + 5, key)
     fut: asyncio.Future = asyncio.get_event_loop().create_future()
     _pending[tag] = fut
     try:
         await _ws.send_text(json.dumps({"action": action, "params": params, "echo": tag}))
-        r = await asyncio.wait_for(fut, timeout)
-        if is_send and r and r.get("status") == "ok":
-            _record_sent_msg_id(r)
-        return r
+        return await asyncio.wait_for(fut, timeout)
     except asyncio.TimeoutError:
         logger.warning("onebot action 响应超时 action=%s(NapCat 可能被风控拒发;若实发成功,"
                        "迟到响应经 _send_tags 兜底登记)", action)
@@ -325,7 +367,7 @@ async def _confirm_own_send(msg_id: str) -> bool:
         return True
     rounds = max(_SENT_RACE_ROUNDS,
                  min(_SENT_RACE_MAX_ROUNDS,
-                     int((settings.onebot_call_timeout + _SENT_RACE_STEP - 1) // _SENT_RACE_STEP)))
+                     math.ceil(settings.onebot_call_timeout / _SENT_RACE_STEP)))
     for _ in range(rounds):
         if _inflight_sends <= 0:
             break
@@ -351,6 +393,11 @@ async def _handle_manual_sent(data: dict) -> None:
     if not oid or oid == str(data.get("self_id", "") or ""):
         logger.info("message_sent 无法定位接收方(target_id/user_id 均无效) self=%s 跳过",
                     data.get("self_id", ""))
+        return
+    if _possible_echo(oid, data):
+        # 仅抑制一次可疑回显，不据此认定送达或补发。
+        _note_sent_id(msg_id)
+        logger.warning("未确认发送存在同内容回显，跳过手动样本")
         return
     content = await _content_or_media_token(data, *_extract_content(data))
     if not oid or not content:

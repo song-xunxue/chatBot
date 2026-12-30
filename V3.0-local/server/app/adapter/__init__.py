@@ -12,7 +12,7 @@ V2.0 才是官方机器人项目(独立演进);通用优化(记忆/拟人化等)
 """
 import logging
 
-from adapter.onebot import OnebotAdapter
+from adapter.onebot import OnebotAdapter, SendError
 
 logger = logging.getLogger(__name__)
 
