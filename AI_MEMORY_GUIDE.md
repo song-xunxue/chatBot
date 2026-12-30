@@ -50,7 +50,9 @@
 
 ---
 
-## 3. 当前状态快照（2026-12-27 更新，动手前先核实）
+## 3. 当前状态快照（2026-12-30 更新，动手前先核实）
+
+- **2026-12-30 · M3 消息投递与后台评分**　两栈采用对象锁，插件生成计划，QQ 逐条核对回执。只让已确认正文进入历史、心情、评分和记忆。M4 可按 `turn_id`、`delivery_status` 和 `delivery_parts` 查询新回合。旧数据不回填。详见[开发计划第 7 节](DEVELOPMENT_PLAN.md)。仅离线验收，未部署。
 
 - **2026-12-27 · M2 通道与任务台账**　两栈面板与插件分权，QQ 只读工具使用显式名单，路由及会话默认 180 秒过期。派发按 request_id 去重，Redis 事务保护终态，超时查 unknown，重复回执不补发通知。旧文档中的令牌、静态路由和两侧工具均可见的描述已过期。配置与恢复见[通道方案第 8 节](Vdafeiyu/docs/09-通道MCP实现方案.md)，离线验收见[开发计划第 6 节](DEVELOPMENT_PLAN.md)。未重启或联调真实宿主。
 
@@ -142,9 +144,11 @@ V3.0/server/app/
 │   │                  #   send_voice(音频 bytes 直传, NapCat 自转 silk——修 1s 截断)
 │   ├── protocol.py    #   PlatformAdapter 协议(V2.0 曾双栈 official|onebot, V3.0 已精简为纯 onebot)
 │   └── reply_guard.py #   出站守卫 sanitize_reply(错误堆栈/429→拟人化兜底; human_authored=True 跳过)
-├── pipeline/          # ★ 消息流水线(平台无关, 零 import 平台代码)
+├── pipeline/          # ★ 消息流水线
 │   ├── runner.py      #   run_stream 九阶段编排(见 §4.3)
-│   ├── stages.py      #   各 stage + run_post_reply_chain(pipeline 与 takeover 共用的回合后副作用链)
+│   ├── turns.py       #   对象锁与后台任务收尾
+│   ├── delivery.py    #   QQ 自动回复与主动发送共用投递计划和回执处理
+│   ├── stages.py      #   写历史、评分及记忆编码
 │   └── tool_loop.py   #   function calling 工具循环
 ├── llm/               # Provider 抽象: registry(glm/deepseek/siliconflow/local 四家)
 │   ├── local.py       #   ★ 本地 provider: Ollama 经 frp, 同步 httpx+to_thread(防 frp 断连), 剥 <think>
@@ -171,7 +175,7 @@ V3.0/server/app/
 ```
 入站: QQ → NapCat → 反向WS /ws (query access_token 鉴权 fail-closed)
   → ws_client: self_id 过滤 → AI 静默判定(静默中→直录历史不进 LLM)
-  → 连发防抖(2s 窗口合并, 图片先过 GLM vision 转描述)
+  → 连发防抖合并 → 按对象排队 → 媒体处理与静默复核
   → pipeline.run_stream:
       ① load_history(最近 20 条)
       ② persona_inject(render_system_prompt, 人设可绑定 provider/model)
@@ -179,14 +183,13 @@ V3.0/server/app/
       ④ mood_inject(心情 prompt_hint 影响语气)
       ⑤ [钩子 on_before_llm: 思考延迟 3-5s]
       ⑥ tool_loop(有注册工具时) 或 llm_stream(SSE 流式)
-      ⑦ mood_update(关键词词表 ±step)
-      ⑧ [钩子 on_message_out: tts_reply 语音 / continuous_send 分段连发]
-      ⑨ run_post_reply_chain: save(硬契约)→score(软)→memory_write(软,后台)
-出站: ctx.reply_text → adapter.send_text(守卫+句号 strip+表情包 token 翻译)
-      / send_voice(音频直传) → call_action 经 WS → NapCat → QQ
+      ⑦ on_message_out 规划语音、配图和分段
+      ⑧ deliver_reply 通过适配器下发 QQ 并确认正文，DSH 跳过
+      ⑨ 保存回合，提交后台评分和记忆任务，更新心情
+后台按对象保序，评分按 reply_mid 写回，编码窗口止于该回复
 ```
 
-**软失败哲学**：除「落库」是硬契约外，评分/记忆/心情/TTS/插件全部 try 吞异常降级——主回复链路永不因附属系统挂掉而中断。
+**投递边界**　QQ 调用方耗尽生成器后不能再次发送。分段遇到失败或未知即停止，纯语音明确失败时才允许降级文本。失败和未知的回复不写入对话正文。
 
 ### 4.4 训练管线三件套（阶段 A+B+C 已通）
 
@@ -227,7 +230,7 @@ renderer 末尾恒追加的硬约束（位置最后=权重最高）：**禁括�
 ### 5.7 AI 静默模式 + 手动回复感知（2026-09-13 重构，原 FIFO 待答队列已删）
 - **静默开关**（原代答开关复用）：开=AI 全静默，用户消息**直录历史**不进 pipeline。
 - **手动静默窗**：自动模式下手动 QQ 回复后 10 分钟 AI 闭嘴（Redis TTL 键）。
-- **手动回复感知**：NapCat 开 reportSelfMessage → `message_sent` 事件 → message_id 去重区分服务器自发/管理员手动 → `record_manual_reply`（落 proxy 消息 source='manual' + 恒正金样本 + 记忆/心情全链）。⚠️ NapCat 坑：message_sent 的 `user_id`=发送者自己，**接收方在 `target_id`**。
+- **手动回复感知**　NapCat 的 `message_sent` 事件优先取 `target_id` 作为接收方。按消息 ID 排除自发回显，缺少明确回执时短时匹配发出的消息。手动回复记录为 `source=manual`，设置静默窗后更新心情和评分。
 
 ### 5.8 表情包与语音
 - **表情包收发**：入站 image/mface 下载存 `server/data/stickers/`（md5 去重）+ vision 描述成语义 token `[表情包: 描述]` 入消息 content（训练上下文语义完整）；出站 token → 表情库双向子串匹配 → image 段 base64 真图，**独立成条**（文本一条+每表情各一条，条间随机 0.4-0.9s）。GLM vision 不收 gif → Pillow 归一化 PNG（gif 取首帧）。

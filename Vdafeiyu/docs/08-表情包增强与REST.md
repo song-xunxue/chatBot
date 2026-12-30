@@ -32,11 +32,9 @@ time_aware 时辰缓存 / proactive_reply 主动搭话）。
 
 回复发出前（pipeline 的 `on_message_out` 钩子，在 **存历史之前** 触发）按可解释算法从
 表情包库挑一张，向 `ctx.reply_text` 末尾追加一行 `[表情包: 描述]` token——出站由
-`onebot.send_text` 解析为真实图片**独立成条**发出；token 同步进历史/训练数据（与
-OUTPUT_CONTRACT 机制一致）。
+`onebot.send_text` 解析为真实图片**独立成条**发出。M3 按气泡核对回执，只有确认发送的表情包才会随正文进入历史。
 
-排除规则（跳过即不配图，debug 日志带原因）：`ctx.reply_sent`（TTS 已发语音等更早插件截胡）/
-空白回复（含纯语音）/ 本条已含表情包 token（**最多 1 张/条**）/ 概率未命中。
+如果通道屏蔽 QQ、已选语音计划、正文为空、本条已有表情包 token 或概率未命中，就跳过自动配图。每条最多追加一张。
 
 ### 3.2 面板参数（plugin.yaml config_schema，全部即时可配）
 
